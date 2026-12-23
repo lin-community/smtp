@@ -1,0 +1,260 @@
+//! Anti-downgrade, bad-certificate, timeout, and concurrent TLS send tests.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tls
+
+@Test
+fun TestStartTlsMissingCapabilityRejectsDowngrade(t: ^testing.Test) {
+	let srvCfg = t.AssertOk(MockSelfSigned())
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = MockListen(t)
+	let port = listener.Port() as I64
+	var cfg = MockConfigBase(srvCfg)
+	cfg.startTls = false
+	let srvTask = spawn { MockServeOne(listener, cfg) }
+
+	var opts = SmtpConfig.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.tlsMode = .StartTls
+	opts.serverName = "localhost"
+	opts.rootCaPem = certPem
+	opts.authMethod = .Plain{ user: "user"; pass: "pass" }
+	opts.readTimeoutMs = 3000
+	opts.writeTimeoutMs = 3000
+	let err = t.AssertErr(SendMail(opts, MockMessage("nodown")))
+	t.Equal(err.kind, .TlsRequired)
+	let capture = srvTask.Join()
+	listener.Close()
+	t.Assert(!capture.usedTls)
+	t.Equal(capture.commands.Len(), 1)
+	t.Equal(capture.commands[0], "EHLO localhost")
+}
+
+@Test
+fun TestStartTls454RejectsDowngrade(t: ^testing.Test) {
+	let srvCfg = t.AssertOk(MockSelfSigned())
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = MockListen(t)
+	let port = listener.Port() as I64
+	var cfg = MockConfigBase(srvCfg)
+	cfg.startTls = true
+	cfg.rejectStartTlsCode = 454
+	let srvTask = spawn { MockServeOne(listener, cfg) }
+
+	var opts = SmtpConfig.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.tlsMode = .StartTls
+	opts.serverName = "localhost"
+	opts.rootCaPem = certPem
+	opts.authMethod = .Plain{ user: "user"; pass: "pass" }
+	opts.readTimeoutMs = 3000
+	opts.writeTimeoutMs = 3000
+	let err = t.AssertErr(SendMail(opts, MockMessage("reject454")))
+	t.Equal(err.kind, .TlsRequired)
+	let capture = srvTask.Join()
+	listener.Close()
+	t.Assert(!capture.usedTls)
+	t.Equal(capture.commands.Len(), 2)
+	t.Equal(capture.commands[0], "EHLO localhost")
+	t.Equal(capture.commands[1], "STARTTLS")
+	t.Assert(!CommandsContain(capture.commands, "AUTH PLAIN " + EncodeAuthPlain("user", "pass")))
+}
+
+@Test
+fun TestTlsBadCertificateAndHostnameRejected(t: ^testing.Test) {
+	let srvCfgA = t.AssertOk(MockSelfSigned())
+	let certPemA = tls.EncodePemBlock("CERTIFICATE", srvCfgA.certChainDer[0])
+	let srvCfgB = t.AssertOk(tls.TlsServerConfig.SelfSignedEd25519("other.local", ["other.local"], []))
+	let wrongPem = tls.EncodePemBlock("CERTIFICATE", srvCfgB.certChainDer[0])
+
+	// 1) Untrusted CA on implicit SMTPS.
+	{
+		var listener = MockListen(t)
+		let port = listener.Port() as I64
+		var cfg = MockConfigBase(srvCfgA)
+		cfg.implicitTls = true
+		let srvTask = spawn { MockServeOne(listener, cfg) }
+		var opts = SmtpConfig.Default()
+		opts.host = "127.0.0.1"
+		opts.port = port
+		opts.tlsMode = .ImplicitTls
+		opts.serverName = "localhost"
+		opts.rootCaPem = wrongPem
+		opts.readTimeoutMs = 3000
+		opts.writeTimeoutMs = 3000
+		let err = t.AssertErr(SendMail(opts, MockMessage("badca")))
+		t.Equal(err.kind, .TlsError)
+		t.Assert(err.message.Contains("TLS handshake failed"))
+		_ = srvTask.Join()
+		listener.Close()
+	}
+	// 2) Hostname mismatch with a trusted CA.
+	{
+		var listener = MockListen(t)
+		let port = listener.Port() as I64
+		var cfg = MockConfigBase(srvCfgA)
+		cfg.implicitTls = true
+		let srvTask = spawn { MockServeOne(listener, cfg) }
+		var opts = SmtpConfig.Default()
+		opts.host = "127.0.0.1"
+		opts.port = port
+		opts.tlsMode = .ImplicitTls
+		opts.serverName = "other.local"
+		opts.rootCaPem = certPemA
+		opts.readTimeoutMs = 3000
+		opts.writeTimeoutMs = 3000
+		let err = t.AssertErr(SendMail(opts, MockMessage("badhost")))
+		t.Equal(err.kind, .TlsError)
+		_ = srvTask.Join()
+		listener.Close()
+	}
+	// 3) STARTTLS handshake failure must not fall back to plaintext or send credentials.
+	{
+		var listener = MockListen(t)
+		let port = listener.Port() as I64
+		var cfg = MockConfigBase(srvCfgA)
+		cfg.startTls = true
+		let srvTask = spawn { MockServeOne(listener, cfg) }
+		var opts = SmtpConfig.Default()
+		opts.host = "127.0.0.1"
+		opts.port = port
+		opts.tlsMode = .StartTls
+		opts.serverName = "localhost"
+		opts.rootCaPem = wrongPem
+		opts.authMethod = .Plain{ user: "user"; pass: "pass" }
+		opts.readTimeoutMs = 3000
+		opts.writeTimeoutMs = 3000
+		let err = t.AssertErr(SendMail(opts, MockMessage("starttlsbad")))
+		t.Equal(err.kind, .TlsError)
+		let capture = srvTask.Join()
+		listener.Close()
+		t.Assert(!capture.usedTls)
+		t.Equal(capture.commands.Len(), 2)
+		t.Equal(capture.commands[0], "EHLO localhost")
+		t.Equal(capture.commands[1], "STARTTLS")
+		t.Assert(!CommandsContain(capture.commands, "AUTH PLAIN " + EncodeAuthPlain("user", "pass")))
+	}
+}
+
+@Test
+fun TestPlaintextAuthRefusedAndTimeoutMapping(t: ^testing.Test) {
+	var opts = SmtpConfig.Default()
+	opts.host = "127.0.0.1"
+	opts.port = 1
+	opts.tlsMode = .Plain
+	opts.authMethod = .Plain{ user: "user"; pass: "pass" }
+	let err = t.AssertErr(SendMail(opts, MockMessage("plainrefuse")))
+	t.Equal(err.kind, .TlsRequired)
+
+	// Read timeout on a silent server maps to SmtpErrorKind.Timeout.
+	var listener = MockListen(t)
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		if let .Ok(conn) = listener.Accept() {
+			time.SleepMillis(300)
+			var c = conn
+			c.Close()
+		}
+		true
+	}
+	var topts = SmtpConfig.Default()
+	topts.host = "127.0.0.1"
+	topts.port = port
+	topts.tlsMode = .Plain
+	topts.readTimeoutMs = 100
+	topts.writeTimeoutMs = 1000
+	let terr = t.AssertErr(SendMail(topts, MockMessage("timeout")))
+	t.Equal(terr.kind, .Timeout)
+	t.Assert(terr.message.Contains("timed out"))
+	t.Assert(srvTask.Join())
+	listener.Close()
+
+	// TLS handshake read timeout after STARTTLS 220 maps to Timeout (never plaintext fallback).
+	let srvCfg = t.AssertOk(MockSelfSigned())
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var l2 = MockListen(t)
+	let p2 = l2.Port() as I64
+	var cfg = MockConfigBase(srvCfg)
+	cfg.startTls = true
+	cfg.hangAfterStartTls = true
+	let srvTask2 = spawn { MockServeOne(l2, cfg) }
+	var hopts = SmtpConfig.Default()
+	hopts.host = "127.0.0.1"
+	hopts.port = p2
+	hopts.tlsMode = .StartTls
+	hopts.serverName = "localhost"
+	hopts.rootCaPem = certPem
+	hopts.readTimeoutMs = 150
+	hopts.writeTimeoutMs = 150
+	hopts.connectTimeoutMs = 1000
+	let herr = t.AssertErr(SendMail(hopts, MockMessage("tlstimeout")))
+	t.Equal(herr.kind, .Timeout)
+	t.Assert(herr.message.Contains("timed out"))
+	_ = srvTask2.Join()
+	l2.Close()
+}
+
+@Test
+@When(BuildTarget.HAS_THREADS)
+fun TestConcurrentTlsSendsRace(t: ^testing.Test) {
+	let srvCfg = t.AssertOk(MockSelfSigned())
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = MockListen(t)
+	let port = listener.Port() as I64
+	var cfg = MockConfigBase(srvCfg)
+	cfg.implicitTls = true
+	cfg.authMode = "PLAIN"
+	cfg.expectUser = "user"
+	cfg.expectPass = "pass"
+
+	var baseOpts = SmtpConfig.Default()
+	baseOpts.host = "127.0.0.1"
+	baseOpts.port = port
+	baseOpts.tlsMode = .ImplicitTls
+	baseOpts.serverName = "localhost"
+	baseOpts.rootCaPem = certPem
+	baseOpts.authMethod = .Plain{ user: "user"; pass: "pass" }
+	baseOpts.readTimeoutMs = 5000
+	baseOpts.writeTimeoutMs = 5000
+
+	let workers = 4
+	let perWorker = 2
+	let total = workers * perWorker
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let o = baseOpts
+		tasks.Push(spawn {
+			var failures: I64 = 0
+			var k: I64 = 0
+			for k < perWorker {
+				let msg = MockMessage("race-" + w.ToString() + "-" + k.ToString())
+				match SendMail(o, msg) {
+					.Ok(_) => {}
+					.Err(_) => {
+						failures += 1
+					}
+				}
+				k += 1
+			}
+			failures
+		})
+		w += 1
+	}
+	// Current coroutine runs the sequential accept loop while client tasks connect concurrently.
+	let served = MockServeMany(listener, cfg, total)
+	var totalFailures: I64 = 0
+	for task in tasks {
+		totalFailures += task.Join()
+	}
+	listener.Close()
+	t.Equal(totalFailures, 0)
+	t.Equal(served, total)
+}

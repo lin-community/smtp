@@ -1,0 +1,113 @@
+//! RFC 2047 UTF-8 header encoding/decoding helpers (ASCII passthrough, Base64 encoded-words).
+
+import std.encoding
+
+fun IsAsciiOnly(s: String) -> Bool {
+	let b = s.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		if b[i] >= 0x80u8 { return false }
+		i += 1
+	}
+	true
+}
+
+fun Utf8CharLen(b: U8) -> I64 {
+	if b < 0x80u8 { return 1 }
+	if b >= 0xC0u8 && b <= 0xDFu8 { return 2 }
+	if b >= 0xE0u8 && b <= 0xEFu8 { return 3 }
+	if b >= 0xF0u8 && b <= 0xF7u8 { return 4 }
+	1
+}
+
+/// Encodes a header value for RFC 2047 UTF-8 transport; ASCII values are returned unchanged,
+/// non-ASCII values become one or more `=?UTF-8?B?...?=` encoded-words folded with CRLF+space.
+pub fun EncodeRfc2047Header(text: String) -> String {
+	if text.Len() == 0 || IsAsciiOnly(text) { return text }
+	let bytes = text.Bytes()
+	let sb = StringBuilder.New()
+	var pos: I64 = 0
+	var first = true
+	for pos < bytes.Len() {
+		if !first {
+			sb.Append("\r\n ")
+		}
+		first = false
+		var end = pos
+		for end < bytes.Len() {
+			let clen = Utf8CharLen(bytes[end])
+			if end + clen > bytes.Len() { break }
+			if end > pos && end + clen - pos > 45 { break }
+			end += clen
+		}
+		if end == pos {
+			end = pos + 1
+		}
+		let b64 = encoding.Base64Encode(bytes[pos..end])
+		sb.Append("=?UTF-8?B?")
+		sb.Append(b64)
+		sb.Append("?=")
+		pos = end
+	}
+	sb.Build()
+}
+
+/// Decodes RFC 2047 `=?UTF-8?B?...?=` encoded-words back to UTF-8 text (used for round-trip tests).
+pub fun DecodeRfc2047Header(text: String) -> String ! SmtpError {
+	let bytes = text.Bytes()
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		if bytes[i] == b'=' && i + 1 < bytes.Len() && bytes[i + 1] == b'?' {
+			let rest = bytes[i..bytes.Len()]
+			let prefix = "=?UTF-8?B?".Bytes()
+			var matches = rest.Len() >= prefix.Len() && prefix.Len() > 0
+			if matches {
+				var k: I64 = 0
+				for k < prefix.Len() {
+					if rest[k] != prefix[k] {
+						matches = false
+						break
+					}
+					k += 1
+				}
+			}
+			if matches {
+				let payloadStart = i + prefix.Len()
+				var endPos: I64 = -1
+				var j = payloadStart
+				for j + 1 < bytes.Len() {
+					if bytes[j] == b'?' && bytes[j + 1] == b'=' {
+						endPos = j
+						break
+					}
+					j += 1
+				}
+				if endPos >= 0 {
+					let b64 = String.FromBytes(bytes[payloadStart..endPos])
+					match encoding.Base64Decode(b64) {
+						.Ok(dec) => {
+							sb.AppendSlice(dec.AsSlice())
+							i = endPos + 2
+							// RFC 2047: linear whitespace between adjacent encoded-words is ignored.
+							var look = i
+							for look < bytes.Len() && (bytes[look] == b' ' || bytes[look] == b'\t' || bytes[look] == b'\r' || bytes[look] == b'\n') {
+								look += 1
+							}
+							if look + 1 < bytes.Len() && bytes[look] == b'=' && bytes[look + 1] == b'?' {
+								i = look
+							}
+							continue
+						}
+						.Err(_) => {
+							return .Err(SmtpError.New(.Protocol, "invalid RFC 2047 Base64 payload"))
+						}
+					}
+				}
+			}
+		}
+		sb.AppendByte(bytes[i])
+		i += 1
+	}
+	.Ok(sb.Build())
+}

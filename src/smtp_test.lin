@@ -1,0 +1,559 @@
+//! Pure protocol, golden transcript, adversarial, and limit tests (no network required).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun TestOptions(mode: TlsMode) -> SmtpConfig {
+	var opts = SmtpConfig.Default()
+	opts.host = "127.0.0.1"
+	opts.port = 587
+	opts.tlsMode = mode
+	opts.ehloDomain = "localhost"
+	opts
+}
+
+fun TestEnvelope() -> Envelope {
+	let rcpts: List[String] = ["bob@example.com", "carol@example.com"]
+	Envelope{ from: "alice@example.com"; recipients: rcpts }
+}
+
+fun TestOneEnvelope() -> Envelope {
+	let rcpts: List[String] = ["bob@example.com"]
+	Envelope{ from: "alice@example.com"; recipients: rcpts }
+}
+
+fun ActionsText(actions: List[SmtpAction]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < actions.Len() {
+		match actions[i] {
+			.SendLine(line) => sb.Append(line)
+			.SendData(data) => {
+				sb.Append("<DATA:")
+				sb.AppendI64(data.Len())
+				sb.Append(">")
+			}
+			.UpgradeTls => sb.Append("<UPGRADE_TLS>")
+			.Done => sb.Append("<DONE>")
+			.Failed(err) => {
+				sb.Append("<FAIL:")
+				sb.Append(err.kind.ToString())
+				sb.Append(">")
+			}
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun FeedText(var proto: SmtpProtocol, text: String) -> List[SmtpAction] {
+	proto.Feed(text.Bytes())
+}
+
+fun ActionData(actions: List[SmtpAction]) -> List[U8] {
+	var i: I64 = 0
+	for i < actions.Len() {
+		match actions[i] {
+			.SendData(data) => return data
+			_ => {}
+		}
+		i += 1
+	}
+	let empty: List[U8] = []
+	empty
+}
+
+@Test
+fun TestGoldenEhloMultiLineAuthPlainAndDataDotStuffing(t: ^testing.Test) {
+	var opts = TestOptions(.ImplicitTls)
+	opts.authMethod = .Plain{ user: "tim"; pass: "tanstaaftanstaaf" }
+	let message = "Subject: Hi\r\n\r\n.line1\r\nok\r\n"
+	let msgBytes: List[U8] = []
+	msgBytes.AppendSlice(message.Bytes())
+	var proto = t.AssertOk(SmtpProtocol.New(opts, TestEnvelope(), msgBytes))
+	t.Equal(proto.StageName(), "await_greeting")
+	t.Assert(proto.TlsEstablished())
+
+	let a1 = FeedText(var proto, "220 mock.local ESMTP\r\n")
+	t.Equal(ActionsText(a1), "EHLO localhost\r\n")
+	t.Equal(proto.StageName(), "await_ehlo")
+
+	// RFC 5321 multi-line EHLO reply with trailing spaces / continuation lines.
+	let ehlo = "250-mock.local\r\n250-SIZE 26214400\r\n250-8BITMIME\r\n250-AUTH PLAIN LOGIN\r\n250 STARTTLS\r\n"
+	let a2 = FeedText(var proto, ehlo)
+	// AUTH PLAIN token is the RFC 4616 example for user "tim" / password "tanstaaftanstaaf".
+	t.Equal(ActionsText(a2), "AUTH PLAIN AHRpbQB0YW5zdGFhZnRhbnN0YWFm\r\n")
+	t.Equal(proto.Capabilities().size, 26_214_400)
+	t.Assert(proto.Capabilities().authPlain)
+	t.Assert(proto.Capabilities().authLogin)
+	t.Assert(proto.Capabilities().startTls)
+	t.Equal(proto.StageName(), "await_auth_plain")
+
+	let a3 = FeedText(var proto, "235 2.7.0 Authentication successful\r\n")
+	t.Equal(ActionsText(a3), "MAIL FROM:<alice@example.com>\r\n")
+
+	let a4 = FeedText(var proto, "250 2.1.0 Ok\r\n")
+	t.Equal(ActionsText(a4), "RCPT TO:<bob@example.com>\r\n")
+
+	let a5 = FeedText(var proto, "250 2.1.5 Ok\r\n")
+	t.Equal(ActionsText(a5), "RCPT TO:<carol@example.com>\r\n")
+
+	let a6 = FeedText(var proto, "251 Forwarded\r\n")
+	t.Equal(ActionsText(a6), "DATA\r\n")
+
+	let a7 = FeedText(var proto, "354 End data with <CR><LF>.<CR><LF>\r\n")
+	t.Equal(ActionsText(a7), "<DATA:31>")
+	let wire = ActionData(a7)
+	t.Equal(String.FromBytes(wire.AsSlice()), "Subject: Hi\r\n\r\n..line1\r\nok\r\n.\r\n")
+
+	let a8 = FeedText(var proto, "250 2.0.0 Queued as 123\r\n")
+	t.Equal(ActionsText(a8), "QUIT\r\n")
+	t.Assert(proto.Accepted())
+
+	let a9 = FeedText(var proto, "221 2.0.0 Bye\r\n")
+	t.Equal(ActionsText(a9), "<DONE>")
+	t.Assert(proto.IsDone())
+	t.Assert(!proto.IsFailed())
+}
+
+@Test
+fun TestGoldenAuthLoginTranscript(t: ^testing.Test) {
+	var opts = TestOptions(.ImplicitTls)
+	opts.authMethod = .Login{ user: "user"; pass: "pass" }
+	var proto = t.AssertOk(SmtpProtocol.New(opts, TestOneEnvelope(), [b'x']))
+	t.Equal(ActionsText(FeedText(var proto, "220 mock ESMTP\r\n")), "EHLO localhost\r\n")
+	t.Equal(ActionsText(FeedText(var proto, "250-mock\r\n250 AUTH LOGIN\r\n")), "AUTH LOGIN\r\n")
+	t.Equal(ActionsText(FeedText(var proto, "334 VXNlcm5hbWU6\r\n")), "dXNlcg==\r\n")
+	t.Equal(ActionsText(FeedText(var proto, "334 UGFzc3dvcmQ6\r\n")), "cGFzcw==\r\n")
+	t.Equal(ActionsText(FeedText(var proto, "235 2.7.0 Authenticated\r\n")), "MAIL FROM:<alice@example.com>\r\n")
+	t.Equal(EncodeAuthLoginText("user"), "dXNlcg==")
+	t.Equal(EncodeAuthPlain("tim", "tanstaaftanstaaf"), "AHRpbQB0YW5zdGFhZnRhbnN0YWFm")
+}
+
+@Test
+fun TestAuthMechanismSelectionAndErrors(t: ^testing.Test) {
+	// Explicit LOGIN succeeds when server advertises LOGIN.
+	var opts = TestOptions(.ImplicitTls)
+	opts.authMethod = .Login{ user: "u"; pass: "p" }
+	var proto = t.AssertOk(SmtpProtocol.New(opts, TestOneEnvelope(), [b'x']))
+	_ = FeedText(var proto, "220 mock ESMTP\r\n")
+	t.Equal(ActionsText(FeedText(var proto, "250-mock\r\n250 AUTH LOGIN\r\n")), "AUTH LOGIN\r\n")
+
+	// Explicit PLAIN refuses when server only advertises LOGIN, without leaking credentials.
+	var opts2 = TestOptions(.ImplicitTls)
+	opts2.authMethod = .Plain{ user: "secret-user"; pass: "secret-pass" }
+	var p2 = t.AssertOk(SmtpProtocol.New(opts2, TestOneEnvelope(), [b'x']))
+	_ = FeedText(var p2, "220 mock ESMTP\r\n")
+	let actions = FeedText(var p2, "250-mock\r\n250 AUTH LOGIN\r\n")
+	t.Assert(ActionsText(actions).Contains("<FAIL:auth failed>"))
+	t.Assert(p2.IsFailed())
+	match p2.Error() {
+		.Some(e) => {
+			t.Equal(e.kind, .AuthFailed)
+			t.Assert(!e.ToString().Contains("secret-pass"))
+			t.Assert(!e.ToString().Contains("secret-user"))
+		}
+		.None => t.Fail("expected error")
+	}
+}
+
+@Test
+fun TestGoldenStartTlsTranscriptAndNoPlaintextDowngrade(t: ^testing.Test) {
+	var opts = TestOptions(.StartTls)
+	opts.authMethod = .Plain{ user: "u"; pass: "p" }
+	var proto = t.AssertOk(SmtpProtocol.New(opts, TestOneEnvelope(), [b'x']))
+	t.Assert(!proto.TlsEstablished())
+	_ = FeedText(var proto, "220 mock ESMTP\r\n")
+	let a1 = FeedText(var proto, "250-mock.local\r\n250-STARTTLS\r\n250 AUTH PLAIN LOGIN\r\n")
+	// Even though AUTH is advertised before TLS, the client must issue STARTTLS first.
+	t.Equal(ActionsText(a1), "STARTTLS\r\n")
+	let a2 = FeedText(var proto, "220 2.0.0 Ready to start TLS\r\n")
+	t.Equal(ActionsText(a2), "<UPGRADE_TLS>")
+	t.Equal(proto.StageName(), "await_tls_ready")
+	// Plaintext bytes arriving while awaiting the handshake are ignored, not parsed as commands.
+	let ignored = FeedText(var proto, "250 AUTH PLAIN\r\n")
+	t.Equal(ignored.Len(), 0)
+	t.Equal(ActionsText(proto.OnTlsEstablished()), "EHLO localhost\r\n")
+	t.Assert(proto.TlsEstablished())
+	let a3 = FeedText(var proto, "250-mock.local\r\n250 AUTH PLAIN LOGIN\r\n")
+	t.Equal(ActionsText(a3), "AUTH PLAIN AHUAcA==\r\n")
+}
+
+@Test
+fun TestImplicitTlsSkipsStartTlsAndAuthNotSentBeforeTls(t: ^testing.Test) {
+	// Implicit SMTPS: even if server advertises STARTTLS, client never issues it.
+	var opts = TestOptions(.ImplicitTls)
+	var proto = t.AssertOk(SmtpProtocol.New(opts, TestOneEnvelope(), [b'x']))
+	_ = FeedText(var proto, "220 mock ESMTP\r\n")
+	let a1 = FeedText(var proto, "250-mock\r\n250-STARTTLS\r\n250 AUTH PLAIN LOGIN\r\n")
+	t.Equal(ActionsText(a1), "MAIL FROM:<alice@example.com>\r\n")
+
+	// STARTTLS mode never sends AUTH before TLS even if the first EHLO advertises AUTH.
+	var opts2 = TestOptions(.StartTls)
+	opts2.authMethod = .Plain{ user: "u"; pass: "p" }
+	var p2 = t.AssertOk(SmtpProtocol.New(opts2, TestOneEnvelope(), [b'x']))
+	_ = FeedText(var p2, "220 mock ESMTP\r\n")
+	let a2 = FeedText(var p2, "250-mock\r\n250 AUTH PLAIN\r\n")
+	t.Assert(ActionsText(a2).Contains("<FAIL:tls required>"))
+	t.Assert(p2.IsFailed())
+}
+
+@Test
+fun TestGoldenReplyParserMultiLineAndFragmented(t: ^testing.Test) {
+	let r1 = t.AssertOk(ParseReplyBlock("250-first\r\n250 second\r\n"))
+	t.Equal(r1.code, 250)
+	t.Equal(r1.lines.Len(), 2)
+	t.Equal(r1.lines[0], "first")
+	t.Equal(r1.lines[1], "second")
+
+	let r2 = t.AssertOk(ParseReplyBlock("220 ready\r\n"))
+	t.Equal(r2.code, 220)
+	t.Equal(r2.lines.Len(), 1)
+	t.Equal(r2.lines[0], "ready")
+
+	let r3 = t.AssertOk(ParseReplyBlock("250-hello\n250 done\n"))
+	t.Equal(r3.code, 250)
+	t.Equal(r3.lines.Len(), 2)
+
+	let partial = "250-first\r\n250 sec".Bytes()
+	let none = t.AssertOk(TryParseReply(partial, SmtpLimits.Default()))
+	match none {
+		.None => {}
+		.Some(_) => t.Fail("partial reply must be incomplete")
+	}
+	let full = "250-first\r\n250 second\r\n".Bytes()
+	let parsed = t.AssertOk(TryParseReply(full, SmtpLimits.Default()))
+	match parsed {
+		.Some(p) => {
+			t.Equal(p.end, full.Len())
+			t.Equal(p.reply.code, 250)
+			t.Equal(p.reply.lines.Len(), 2)
+		}
+		.None => t.Fail("full reply must parse")
+	}
+
+	// Exact maxLineBytes boundary: line content length N passes at N, fails at N-1.
+	let lineOnly = "250 ok\r\n"
+	let exact = lineOnly.Bytes()
+	var exactLimits = SmtpLimits.Default()
+	exactLimits.maxLineBytes = 6
+	let atLimit = t.AssertOk(TryParseReply(exact, exactLimits))
+	match atLimit {
+		.Some(_) => {}
+		.None => t.Fail("reply at exact maxLineBytes must parse")
+	}
+	exactLimits.maxLineBytes = 5
+	let overLimit = TryParseReply(exact, exactLimits)
+	match overLimit {
+		.Ok(_) => t.Fail("reply above maxLineBytes must fail")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+	// Exact maxReplyLines boundary: 2-line reply passes at 2, fails at 1.
+	let multiBytes = "250-a\r\n250 b\r\n".Bytes()
+	var lineLimits = SmtpLimits.Default()
+	lineLimits.maxReplyLines = 2
+	let twoLines = t.AssertOk(TryParseReply(multiBytes, lineLimits))
+	match twoLines {
+		.Some(p) => t.Equal(p.reply.lines.Len(), 2)
+		.None => t.Fail("2-line reply must parse with maxReplyLines=2")
+	}
+	lineLimits.maxReplyLines = 1
+	match TryParseReply(multiBytes, lineLimits) {
+		.Ok(_) => t.Fail("2-line reply above maxReplyLines=1 must fail")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+
+	// Malformed replies.
+	let defaults = SmtpLimits.Default()
+	let badCode = TryParseReply("25 ready\r\n".Bytes(), defaults)
+	match badCode {
+		.Ok(_) => t.Fail("short status code must fail")
+		.Err(e) => t.Equal(e.kind, .Protocol)
+	}
+	let badSep = TryParseReply("250ready\r\n".Bytes(), defaults)
+	match badSep {
+		.Ok(_) => t.Fail("missing separator must fail")
+		.Err(e) => t.Equal(e.kind, .Protocol)
+	}
+	let mismatch = TryParseReply("250-one\r\n251 two\r\n".Bytes(), defaults)
+	match mismatch {
+		.Ok(_) => t.Fail("mismatched multi-line code must fail")
+		.Err(e) => t.Equal(e.kind, .Protocol)
+	}
+	let trail = ParseReplyBlock("250 ok\r\n250 extra\r\n")
+	match trail {
+		.Ok(_) => t.Fail("trailing bytes must fail")
+		.Err(e) => t.Equal(e.kind, .Protocol)
+	}
+}
+
+@Test
+fun TestGoldenDotStuffingAndDecode(t: ^testing.Test) {
+	let empty: List[U8] = []
+	let encEmpty = EncodeData(empty)
+	t.Equal(String.FromBytes(encEmpty.AsSlice()), ".\r\n")
+	let decEmpty = t.AssertOk(DecodeData(encEmpty))
+	t.Equal(decEmpty.Len(), 0)
+
+	let simple: List[U8] = []
+	simple.AppendSlice("hello".Bytes())
+	t.Equal(String.FromBytes(EncodeData(simple).AsSlice()), "hello\r\n.\r\n")
+	let simpleBody: List[U8] = []
+	simpleBody.AppendSlice("hello\r\n".Bytes())
+	t.Equal(String.FromBytes(t.AssertOk(DecodeData(EncodeData(simpleBody))).AsSlice()), "hello\r\n")
+
+	let dotted: List[U8] = []
+	dotted.AppendSlice(".first\r\nsecond\r\n..third\r\n".Bytes())
+	let encDotted = EncodeData(dotted)
+	t.Equal(String.FromBytes(encDotted.AsSlice()), "..first\r\nsecond\r\n...third\r\n.\r\n")
+	t.Equal(String.FromBytes(t.AssertOk(DecodeData(encDotted)).AsSlice()), ".first\r\nsecond\r\n..third\r\n")
+
+	// Bare LF / bare CR are normalized to CRLF; leading dots after any EOL are stuffed.
+	let lf: List[U8] = []
+	lf.AppendSlice("a\n.b\r\n.c\rd".Bytes())
+	let encLf = EncodeData(lf)
+	t.Equal(String.FromBytes(encLf.AsSlice()), "a\r\n..b\r\n..c\r\nd\r\n.\r\n")
+	t.Equal(String.FromBytes(t.AssertOk(DecodeData(encLf)).AsSlice()), "a\r\n.b\r\n.c\r\nd\r\n")
+
+	// Decode rejects missing terminator and an illegal single-dot line.
+	let missingList: List[U8] = []
+	missingList.AppendSlice("hello\r\n".Bytes())
+	match DecodeData(missingList) {
+		.Ok(_) => t.Fail("missing terminator must fail")
+		.Err(e) => t.Equal(e.kind, .Protocol)
+	}
+	let badDotList: List[U8] = []
+	badDotList.AppendSlice(".foo\r\n.\r\n".Bytes())
+	match DecodeData(badDotList) {
+		.Ok(_) => t.Fail("single-dot line must fail")
+		.Err(e) => t.Equal(e.kind, .Protocol)
+	}
+}
+
+@Test
+fun TestBoundaryGenerationDeterministicAndSafe(t: ^testing.Test) {
+	let b0 = GenerateBoundary("seed", 0)
+	let b0b = GenerateBoundary("seed", 0)
+	let b1 = GenerateBoundary("seed", 1)
+	let other = GenerateBoundary("other", 0)
+	t.Equal(b0, b0b)
+	t.Assert(b0 != b1)
+	t.Assert(b0 != other)
+	t.Assert(b0.StartsWith("=_LinSmtp_"))
+	t.Assert(b0.Len() >= 20 && b0.Len() <= 70)
+	t.Assert(!HasCrlfNul(b0))
+}
+
+@Test
+fun TestStressDotStuffAndProtocolTranscript(t: ^testing.Test) {
+	// High-iteration dot-stuff/roundtrip invariant: 10,000 varied CRLF/LF messages.
+	var checksum: I64 = 0
+	var iter: I64 = 0
+	for iter < 10_000 {
+		let raw: List[U8] = []
+		let n = iter % 37 + 1
+		var j: I64 = 0
+		for j < n {
+			let c = ((iter * 13 + j * 7) % 251) as U8
+			if c == b'.' || c == b'\n' || c == b'\r' {
+				raw.Push(b'x')
+			} else {
+				raw.Push(c)
+			}
+			j += 1
+		}
+		raw.Push(b'\r')
+		raw.Push(b'\n')
+		raw.Push(b'.')
+		raw.Push(b'.')
+		raw.Push(b'd')
+		raw.Push(b'\r')
+		raw.Push(b'\n')
+		let encoded = EncodeData(raw)
+		let decoded = t.AssertOk(DecodeData(encoded))
+		t.Assert(decoded.Len() == raw.Len())
+		checksum += decoded.Len() + encoded.Len()
+		iter += 1
+	}
+	t.Assert(checksum > 0)
+
+	// 1,000 full Sans-IO SMTP transactions with multi-line replies and rotatable bodies.
+	let opts = TestOptions(.ImplicitTls)
+	var doneCount: I64 = 0
+	var tx: I64 = 0
+	for tx < 1_000 {
+		let msg: List[U8] = []
+		msg.AppendSlice("Subject: stress-".Bytes())
+		msg.AppendSlice(tx.ToString().Bytes())
+		msg.AppendSlice("\r\n\r\n.body line ".Bytes())
+		msg.AppendSlice(tx.ToString().Bytes())
+		msg.AppendSlice("\r\n".Bytes())
+		var proto = t.AssertOk(SmtpProtocol.New(opts, TestOneEnvelope(), msg))
+		_ = FeedText(var proto, "220 mock ESMTP\r\n")
+		_ = FeedText(var proto, "250-mock\r\n250-SIZE 26214400\r\n250 AUTH PLAIN LOGIN\r\n")
+		_ = FeedText(var proto, "250 Ok\r\n")
+		_ = FeedText(var proto, "250 Ok\r\n")
+		_ = FeedText(var proto, "354 Go\r\n")
+		let sendActions = FeedText(var proto, "250 Queued\r\n")
+		let quitActions = FeedText(var proto, "221 Bye\r\n")
+		t.Assert(proto.IsDone())
+		t.Assert(proto.Accepted())
+		t.Assert(ActionsText(sendActions).Contains("QUIT\r\n"))
+		t.Assert(ActionsText(quitActions).Contains("<DONE>"))
+		doneCount += 1
+		tx += 1
+	}
+	t.Equal(doneCount, 1_000)
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestStressConcurrentProtocolTransactions(t: ^testing.Test) {
+	let opts = TestOptions(.ImplicitTls)
+	let messages: List[List[U8]] = []
+	var m: I64 = 0
+	for m < 4 {
+		let msg: List[U8] = []
+		msg.AppendSlice("Subject: concurrent-".Bytes())
+		msg.AppendSlice(m.ToString().Bytes())
+		msg.AppendSlice("\r\n\r\n.concurrent body ".Bytes())
+		msg.AppendSlice(m.ToString().Bytes())
+		msg.AppendSlice("\r\n".Bytes())
+		messages.Push(msg)
+		m += 1
+	}
+	let workers = 6
+	let perWorker = 250
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let sharedOpts = opts
+		let sharedMessages = messages
+		let workerId = w
+		tasks.Push(spawn {
+			var failures: I64 = 0
+			var checksum: I64 = 0
+			var i: I64 = 0
+			for i < perWorker {
+				let msg = sharedMessages[(workerId + i) % sharedMessages.Len()]
+				match SmtpProtocol.New(sharedOpts, TestOneEnvelope(), msg) {
+					.Ok(proto0) => {
+						var proto = proto0
+						_ = proto.Feed("220 mock ESMTP\r\n".Bytes())
+						_ = proto.Feed("250-mock\r\n250-SIZE 26214400\r\n250 AUTH PLAIN LOGIN\r\n".Bytes())
+						let a1 = proto.Feed("250 2.1.0 Ok\r\n".Bytes())
+						let a2 = proto.Feed("250 2.1.5 Ok\r\n".Bytes())
+						let a3 = proto.Feed("354 Go\r\n".Bytes())
+						let a4 = proto.Feed("250 Queued\r\n".Bytes())
+						let a5 = proto.Feed("221 Bye\r\n".Bytes())
+						if !proto.IsDone() || !proto.Accepted() {
+							failures += 1
+						}
+						var dataLen: I64 = 0
+						var k: I64 = 0
+						for k < a3.Len() {
+							match a3[k] {
+								.SendData(data) => {
+									dataLen += data.Len()
+								}
+								_ => {}
+							}
+							k += 1
+						}
+						checksum += a1.Len() + a2.Len() + a4.Len() + a5.Len() + dataLen
+					}
+					.Err(_) => {
+						failures += 1
+					}
+				}
+				i += 1
+			}
+			if checksum <= 0 {
+				failures += 1
+			}
+			failures
+		})
+		w += 1
+	}
+	var totalFailures: I64 = 0
+	for task in tasks {
+		totalFailures += task.Join()
+	}
+	t.Equal(totalFailures, 0)
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestStressConcurrentMimeBuildsSharedReadOnly(t: ^testing.Test) {
+	let sharedMsg = BaseMessageForConcurrency()
+	let opts = MimeOptions{ boundarySeed: "race"; maxMessageBytes: MAX_MESSAGE_BYTES }
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 6 {
+		let m = sharedMsg
+		let o = opts
+		let id = w
+		tasks.Push(spawn {
+			var failures: I64 = 0
+			var checksum: I64 = 0
+			var i: I64 = 0
+			for i < 200 {
+				match BuildMimeWithOptions(m, o) {
+					.Ok(out) => {
+						if out.Len() <= 0 {
+							failures += 1
+						}
+						checksum += out.Len() + id * 0
+					}
+					.Err(_) => {
+						failures += 1
+					}
+				}
+				i += 1
+			}
+			if checksum <= 0 {
+				failures += 1
+			}
+			failures
+		})
+		w += 1
+	}
+	var totalFailures: I64 = 0
+	for task in tasks {
+		totalFailures += task.Join()
+	}
+	t.Equal(totalFailures, 0)
+}
+
+fun BaseMessageForConcurrency() -> Email {
+	let to: List[String] = ["bob@example.com"]
+	let cc: List[String] = []
+	let bcc: List[String] = []
+	let hdrs: List[Header] = []
+	let atts: List[Attachment] = []
+	let data = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		data.Push(((i * 13 + 5) % 256) as U8)
+		i += 1
+	}
+	atts.Push(Attachment{
+		filename: "shared.bin"
+		contentType: "application/octet-stream"
+		data: data
+	})
+	Email{
+		from: "alice@example.com"
+		to: to
+		cc: cc
+		bcc: bcc
+		replyTo: ""
+		subject: "Concurrent shared MIME"
+		text: "shared text\n"
+		html: "<p>shared html</p>\n"
+		attachments: atts
+		headers: hdrs
+		date: ""
+	}
+}

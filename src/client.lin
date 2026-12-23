@@ -1,0 +1,150 @@
+//! Thin `std.net` SMTP client shell driving the Sans-IO protocol machine.
+//!
+//! Builds MIME, runs the pure `SmtpProtocol` transaction, and executes emitted
+//! actions over the verified `Transport`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+
+/// Reusable SMTP client configuration wrapper.
+pub struct SmtpClient {
+	options: SmtpConfig
+}
+
+/// Applies actions emitted by `SmtpProtocol` to the transport, handling STARTTLS upgrades.
+fun ApplyActions(var proto: SmtpProtocol, var transport: Transport, opts: SmtpConfig, initial: List[SmtpAction]) -> Unit ! SmtpError {
+	let queue: List[SmtpAction] = []
+	queue.AppendAll(initial)
+	var idx: I64 = 0
+	for idx < queue.Len() {
+		let act = queue[idx]
+		idx += 1
+		match act {
+			.SendLine(line) => {
+				let bytes = List[U8].WithCapacity(line.Len())
+				bytes.AppendSlice(line.Bytes())
+				try transport.WriteBytes(bytes)
+			}
+			.SendData(data) => {
+				try transport.WriteBytes(data)
+			}
+			.UpgradeTls => {
+				try transport.UpgradeTls(opts)
+				let nextActs = proto.OnTlsEstablished()
+				queue.AppendAll(nextActs)
+			}
+			.Done => {
+				return .Ok(.())
+			}
+			.Failed(err) => {
+				return .Err(err)
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Runs one complete SMTP session over an established transport, reading until QUIT completes.
+fun DriveSession(var proto: SmtpProtocol, var transport: Transport, opts: SmtpConfig) -> Unit ! SmtpError {
+	let readBuf: List[U8] = []
+	for true {
+		if proto.IsDone() { return .Ok(.()) }
+		if proto.IsFailed() {
+			match proto.Error() {
+				.Some(e) => return .Err(e)
+				.None => return .Err(SmtpError.New(.Protocol, "SMTP session failed"))
+			}
+		}
+		readBuf.Clear()
+		let n = match transport.ReadInto(readBuf, 4096) {
+			.Ok(got) => got
+			.Err(e) => {
+				// After the server accepted DATA, a QUIT read failure must not fail the send.
+				if proto.Accepted() { return .Ok(.()) }
+				return .Err(e)
+			}
+		}
+		if n == 0 {
+			if proto.Accepted() { return .Ok(.()) }
+			return .Err(SmtpError.New(.Protocol, "unexpected EOF from SMTP server"))
+		}
+		let actions = proto.Feed(readBuf.AsSlice())
+		match ApplyActions(var proto, var transport, opts, actions) {
+			.Ok(_) => {}
+			.Err(e) => {
+				if proto.Accepted() { return .Ok(.()) }
+				return .Err(e)
+			}
+		}
+		if proto.IsDone() { return .Ok(.()) }
+		if proto.IsFailed() {
+			match proto.Error() {
+				.Some(e) => return .Err(e)
+				.None => return .Err(SmtpError.New(.Protocol, "SMTP session failed"))
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun SendPrepared(opts: SmtpConfig, envelope: Envelope, mime: List[U8]) -> Unit ! SmtpError {
+	var proto = try SmtpProtocol.New(opts, envelope, mime)
+	var transport = try ConnectTransport(opts)
+	let res = DriveSession(var proto, var transport, opts)
+	transport.Close()
+	res
+}
+
+/// Sends one prepared envelope + raw RFC 5322 message using a fresh connection.
+pub fun SendRawMail(options: SmtpConfig, envelope: Envelope, mime: List[U8]) -> Unit ! SmtpError {
+	try options.Validate()
+	SendPrepared(options, envelope, mime)
+}
+
+/// One-shot send: validates options/message, builds MIME, connects, authenticates, and sends.
+pub fun SendMail(options: SmtpConfig, msg: Email) -> Unit ! SmtpError {
+	try options.Validate()
+	let envelope = try EnvelopeFromMessage(msg)
+	let mimeOpts = MimeOptions{
+		boundarySeed: "lin-smtp"
+		maxMessageBytes: options.limits.maxMessageBytes
+	}
+	let mime = try BuildMimeWithOptions(msg, mimeOpts)
+	SendPrepared(options, envelope, mime)
+}
+
+/// One-shot `SendMail` alias matching the concise client entry point.
+pub fun Send(options: SmtpConfig, msg: Email) -> Unit ! SmtpError {
+	SendMail(options, msg)
+}
+
+def SmtpClient {
+	/// Creates a client after validating options (including the 25 MiB ceiling and TLS policy).
+	pub fun New(options: SmtpConfig) -> SmtpClient ! SmtpError {
+		try options.Validate()
+		.Ok(SmtpClient{ options: options })
+	}
+
+	/// Returns the immutable options associated with this client.
+	pub fun Options(self) -> SmtpConfig {
+		self.options
+	}
+
+	/// Sends a `MailMessage` using a fresh connection (MIME built with the configured limit).
+	pub fun Send(self, msg: Email) -> Unit ! SmtpError {
+		let opts = self.options
+		let envelope = try EnvelopeFromMessage(msg)
+		let mimeOpts = MimeOptions{
+			boundarySeed: "lin-smtp"
+			maxMessageBytes: opts.limits.maxMessageBytes
+		}
+		let mime = try BuildMimeWithOptions(msg, mimeOpts)
+		SendPrepared(opts, envelope, mime)
+	}
+
+	/// Sends a pre-built MIME byte payload with an explicit envelope.
+	pub fun SendMime(self, envelope: Envelope, mime: List[U8]) -> Unit ! SmtpError {
+		SendPrepared(self.options, envelope, mime)
+	}
+}

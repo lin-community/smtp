@@ -1,0 +1,411 @@
+//! Public configuration, limits, mail message, and validation types for `smtp`.
+//!
+//! This module is target-independent (no IO, no network, no system clock) and
+//! contains every hard safety limit enforced by the protocol and MIME layers.
+
+/// Hard ceiling for a single RFC 5322 message: 25 MiB.
+pub const MAX_MESSAGE_BYTES: I64 = 26_214_400
+/// Default maximum envelope recipients accepted per transaction.
+pub const MAX_RECIPIENTS: I64 = 100
+/// Default maximum bytes on one SMTP reply line.
+pub const DEFAULT_MAX_LINE_BYTES: I64 = 65_536
+/// Hard ceiling for one configurable SMTP reply line: 1 MiB.
+pub const MAX_LINE_BYTES_LIMIT: I64 = 1_048_576
+/// Default maximum number of lines in one multi-line SMTP reply.
+pub const DEFAULT_MAX_REPLY_LINES: I64 = 64
+/// Hard ceiling for configurable reply continuation lines.
+pub const MAX_REPLY_LINES_LIMIT: I64 = 1024
+
+/// Transport security mode: plaintext, implicit SMTPS (465), or explicit STARTTLS (587).
+pub enum TlsMode {
+	Plain
+	ImplicitTls
+	StartTls
+}
+
+/// SMTP AUTH mechanism selection. Credentials live inside the selected variant.
+pub enum AuthMethod {
+	None
+	Plain {
+		user: String
+		pass: String
+	}
+	Login {
+		user: String
+		pass: String
+	}
+}
+
+/// Pre-allocation and parsing limits with validated boundaries.
+pub struct SmtpLimits {
+	pub maxMessageBytes: I64 = MAX_MESSAGE_BYTES
+	pub maxRecipients: I64 = MAX_RECIPIENTS
+	pub maxLineBytes: I64 = DEFAULT_MAX_LINE_BYTES
+	pub maxReplyLines: I64 = DEFAULT_MAX_REPLY_LINES
+}
+
+def SmtpLimits {
+	/// Creates default limits (25 MiB message, 100 recipients, 64 KiB line, 64 reply lines).
+	pub fun Default() -> SmtpLimits {
+		SmtpLimits{
+			maxMessageBytes: MAX_MESSAGE_BYTES
+			maxRecipients: MAX_RECIPIENTS
+			maxLineBytes: DEFAULT_MAX_LINE_BYTES
+			maxReplyLines: DEFAULT_MAX_REPLY_LINES
+		}
+	}
+
+	/// Validates each limit against its supported range and hard ceilings.
+	pub fun Validate(self) -> Unit ! SmtpError {
+		if self.maxMessageBytes < 1 || self.maxMessageBytes > MAX_MESSAGE_BYTES {
+			return .Err(SmtpError.New(.InvalidConfig, "limit maxMessageBytes: must be between 1 and " + MAX_MESSAGE_BYTES.ToString()))
+		}
+		if self.maxRecipients < 1 || self.maxRecipients > MAX_RECIPIENTS {
+			return .Err(SmtpError.New(.InvalidConfig, "limit maxRecipients: must be between 1 and " + MAX_RECIPIENTS.ToString()))
+		}
+		if self.maxLineBytes < 4 || self.maxLineBytes > MAX_LINE_BYTES_LIMIT {
+			return .Err(SmtpError.New(.InvalidConfig, "limit maxLineBytes: must be between 4 and " + MAX_LINE_BYTES_LIMIT.ToString()))
+		}
+		if self.maxReplyLines < 1 || self.maxReplyLines > MAX_REPLY_LINES_LIMIT {
+			return .Err(SmtpError.New(.InvalidConfig, "limit maxReplyLines: must be between 1 and " + MAX_REPLY_LINES_LIMIT.ToString()))
+		}
+		.Ok(.())
+	}
+}
+
+/// Connection, authentication, and limit configuration. `SmtpConfig.Default()` targets STARTTLS on port 587.
+pub struct SmtpConfig {
+	pub host: String = "127.0.0.1"
+	pub port: I64 = 587
+	pub tlsMode: TlsMode = .StartTls
+	pub serverName: String = ""
+	pub rootCaPem: String = ""
+	pub authMethod: AuthMethod = .None
+	pub ehloDomain: String = "localhost"
+	pub connectTimeoutMs: I64 = 10_000
+	pub readTimeoutMs: I64 = 15_000
+	pub writeTimeoutMs: I64 = 15_000
+	pub limits: SmtpLimits = SmtpLimits{}
+	pub allowPlaintextAuth: Bool = false
+}
+
+/// Backwards-compatible alias for `SmtpConfig`.
+pub type SmtpOptions = SmtpConfig
+
+/// Alias documenting bare visible-ASCII mailbox strings (`local@domain`).
+pub type Address = String
+
+/// Ordered custom header. Names must be RFC 5322 tokens; values reject all control characters.
+pub struct Header {
+	pub name: String
+	pub value: String
+}
+
+/// Binary attachment encoded as MIME base64 with 76-character CRLF-wrapped lines.
+pub struct Attachment {
+	pub filename: String
+	pub contentType: String = "application/octet-stream"
+	pub data: List[U8] = []
+}
+
+/// Complete outgoing mail message. Addresses are bare ASCII `local@domain` paths.
+pub struct Email {
+	pub from: String
+	pub to: List[String] = []
+	pub cc: List[String] = []
+	pub bcc: List[String] = []
+	pub replyTo: String = ""
+	pub subject: String = ""
+	pub text: String = ""
+	pub html: String = ""
+	pub attachments: List[Attachment] = []
+	pub headers: List[Header] = []
+	pub date: String = ""
+}
+
+/// Backwards-compatible alias for `Email`.
+pub type MailMessage = Email
+
+/// Envelope sender and recipient paths used for `MAIL FROM` / `RCPT TO`.
+pub struct Envelope {
+	pub from: String
+	pub recipients: List[String] = []
+}
+
+/// Options for the pure RFC 5322 MIME builder.
+pub struct MimeOptions {
+	pub boundarySeed: String = "lin-smtp"
+	pub maxMessageBytes: I64 = MAX_MESSAGE_BYTES
+}
+
+/// Returns `true` when `s` contains NUL, CR, or LF (the SMTP/header injection bytes).
+pub fun HasCrlfNul(s: String) -> Bool {
+	let b = s.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == 0u8 || c == b'\r' || c == b'\n' { return true }
+		i += 1
+	}
+	false
+}
+
+/// Returns `true` when `s` contains any ASCII control byte (`< 0x20` or `0x7F`).
+pub fun HasControlByte(s: String) -> Bool {
+	let b = s.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c < 0x20u8 || c == 0x7Fu8 { return true }
+		i += 1
+	}
+	false
+}
+
+fun IsAsciiVisible(c: U8) -> Bool {
+	c >= 0x21u8 && c <= 0x7Eu8
+}
+
+/// Validates a header value (Subject, Reply-To, Date, custom header values).
+pub fun ValidateHeaderValue(field: String, value: String) -> Unit ! SmtpError {
+	if HasControlByte(value) {
+		return .Err(SmtpError.New(.HeaderInjection, field + " contains forbidden control/CR/LF/NUL byte"))
+	}
+	.Ok(.())
+}
+
+/// Validates an RFC 5322 field-name token (visible ASCII excluding whitespace and colon).
+pub fun ValidateHeaderName(name: String) -> Unit ! SmtpError {
+	if name.Len() == 0 || name.Len() > 78 {
+		return .Err(SmtpError.New(.HeaderInjection, "header name must be 1..78 bytes"))
+	}
+	let b = name.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == 0u8 || c == b'\r' || c == b'\n' || c == b':' || c == b' ' || c == b'\t' || !IsAsciiVisible(c) {
+			return .Err(SmtpError.New(.HeaderInjection, "header name contains forbidden byte"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates one bare envelope/header address (`local@domain`, visible ASCII only).
+pub fun ValidateAddress(address: String) -> Unit ! SmtpError {
+	if HasCrlfNul(address) {
+		return .Err(SmtpError.New(.HeaderInjection, "address contains forbidden CR/LF/NUL byte"))
+	}
+	if address.Len() == 0 || address.Len() > 254 {
+		return .Err(SmtpError.New(.InvalidAddress, "address must be 1..254 bytes"))
+	}
+	let b = address.Bytes()
+	var at: I64 = -1
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == b'<' || c == b'>' || c == b' ' {
+			return .Err(SmtpError.New(.InvalidAddress, "address contains angle bracket or space"))
+		}
+		if !IsAsciiVisible(c) {
+			return .Err(SmtpError.New(.InvalidAddress, "address contains non-visible-ASCII byte"))
+		}
+		if c == b',' || c == b';' || c == b':' || c == b'\\' || c == b'"' || c == b'(' || c == b')' || c == b'[' || c == b']' {
+			return .Err(SmtpError.New(.InvalidAddress, "address contains disallowed character"))
+		}
+		if c == b'@' {
+			if at >= 0 {
+				return .Err(SmtpError.New(.InvalidAddress, "address contains multiple '@'"))
+			}
+			at = i
+		}
+		i += 1
+	}
+	if at <= 0 || at >= address.Len() - 1 {
+		return .Err(SmtpError.New(.InvalidAddress, "address must be local@domain"))
+	}
+	.Ok(.())
+}
+
+/// Validates an envelope sender and recipient list using `maxRecipients`.
+pub fun ValidateEnvelopeWithLimit(envelope: Envelope, maxRecipients: I64) -> Unit ! SmtpError {
+	try ValidateAddress(envelope.from)
+	if envelope.recipients.Len() == 0 {
+		return .Err(SmtpError.New(.InvalidConfig, "envelope requires at least one recipient"))
+	}
+	if envelope.recipients.Len() > maxRecipients {
+		return .Err(SmtpError.New(.LimitExceeded, "too many recipients (" + envelope.recipients.Len().ToString() + " > " + maxRecipients.ToString() + ")"))
+	}
+	var i: I64 = 0
+	for i < envelope.recipients.Len() {
+		try ValidateAddress(envelope.recipients[i])
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates an envelope with the default 100 recipient limit.
+pub fun ValidateEnvelope(envelope: Envelope) -> Unit ! SmtpError {
+	ValidateEnvelopeWithLimit(envelope, MAX_RECIPIENTS)
+}
+
+/// Validates an attachment filename (control bytes rejected, non-empty, bounded).
+pub fun ValidateAttachmentFilename(filename: String) -> Unit ! SmtpError {
+	if HasControlByte(filename) {
+		return .Err(SmtpError.New(.HeaderInjection, "attachment filename contains forbidden control/CR/LF/NUL byte"))
+	}
+	if filename.Len() == 0 || filename.Len() > 200 {
+		return .Err(SmtpError.New(.InvalidConfig, "attachment filename must be 1..200 bytes"))
+	}
+	.Ok(.())
+}
+
+/// Validates an attachment MIME content type.
+pub fun ValidateContentType(contentType: String) -> Unit ! SmtpError {
+	if HasControlByte(contentType) {
+		return .Err(SmtpError.New(.HeaderInjection, "attachment content type contains forbidden control/CR/LF/NUL byte"))
+	}
+	if contentType.Len() == 0 || contentType.Len() > 128 {
+		return .Err(SmtpError.New(.InvalidConfig, "attachment content type must be 1..128 bytes"))
+	}
+	if !contentType.Contains("/") {
+		return .Err(SmtpError.New(.InvalidConfig, "attachment content type must be type/subtype"))
+	}
+	.Ok(.())
+}
+
+fun ValidateCommandText(field: String, value: String) -> Unit ! SmtpError {
+	if HasCrlfNul(value) {
+		return .Err(SmtpError.New(.InvalidConfig, field + " must not contain CR/LF/NUL"))
+	}
+	.Ok(.())
+}
+
+fun ValidateAuthMethod(method: AuthMethod) -> Unit ! SmtpError {
+	match method {
+		.None => {}
+		.Plain{ user; pass } => {
+			if user.Len() == 0 || pass.Len() == 0 {
+				return .Err(SmtpError.New(.InvalidConfig, "authMethod Plain requires non-empty user and pass"))
+			}
+			if user.Len() > 1024 || pass.Len() > 1024 {
+				return .Err(SmtpError.New(.InvalidConfig, "authMethod user/pass must be at most 1024 bytes"))
+			}
+		}
+		.Login{ user; pass } => {
+			if user.Len() == 0 || pass.Len() == 0 {
+				return .Err(SmtpError.New(.InvalidConfig, "authMethod Login requires non-empty user and pass"))
+			}
+			if user.Len() > 1024 || pass.Len() > 1024 {
+				return .Err(SmtpError.New(.InvalidConfig, "authMethod user/pass must be at most 1024 bytes"))
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Returns the configured auth username, or `""` for `AuthMethod.None`.
+pub fun AuthUsername(method: AuthMethod) -> String {
+	match method {
+		.None => ""
+		.Plain{ user; pass: _ } => user
+		.Login{ user; pass: _ } => user
+	}
+}
+
+/// Returns the configured auth password, or `""` for `AuthMethod.None`.
+pub fun AuthPassword(method: AuthMethod) -> String {
+	match method {
+		.None => ""
+		.Plain{ user: _; pass } => pass
+		.Login{ user: _; pass } => pass
+	}
+}
+
+/// Returns `true` when `method` carries credentials.
+pub fun AuthHasCredentials(method: AuthMethod) -> Bool {
+	match method {
+		.None => false
+		.Plain{ user: _; pass: _ } => true
+		.Login{ user: _; pass: _ } => true
+	}
+}
+
+fun ValidateOptions(opts: SmtpConfig) -> Unit ! SmtpError {
+	try opts.limits.Validate()
+	try ValidateCommandText("option host", opts.host)
+	if opts.host.Len() == 0 || opts.host.Len() > 255 {
+		return .Err(SmtpError.New(.InvalidConfig, "option host: must be 1..255 bytes"))
+	}
+	if opts.port <= 0 || opts.port > 65535 {
+		return .Err(SmtpError.New(.InvalidConfig, "option port: must be between 1 and 65535"))
+	}
+	try ValidateCommandText("option ehloDomain", opts.ehloDomain)
+	if opts.ehloDomain.Len() == 0 || opts.ehloDomain.Len() > 255 {
+		return .Err(SmtpError.New(.InvalidConfig, "option ehloDomain: must be 1..255 bytes"))
+	}
+	try ValidateCommandText("option serverName", opts.serverName)
+	if opts.serverName.Len() > 255 {
+		return .Err(SmtpError.New(.InvalidConfig, "option serverName: must be at most 255 bytes"))
+	}
+	if opts.connectTimeoutMs < 1 || opts.connectTimeoutMs > 600_000 {
+		return .Err(SmtpError.New(.InvalidConfig, "option connectTimeoutMs: must be between 1 and 600000"))
+	}
+	if opts.readTimeoutMs < 1 || opts.readTimeoutMs > 600_000 {
+		return .Err(SmtpError.New(.InvalidConfig, "option readTimeoutMs: must be between 1 and 600000"))
+	}
+	if opts.writeTimeoutMs < 1 || opts.writeTimeoutMs > 600_000 {
+		return .Err(SmtpError.New(.InvalidConfig, "option writeTimeoutMs: must be between 1 and 600000"))
+	}
+	try ValidateAuthMethod(opts.authMethod)
+	if AuthHasCredentials(opts.authMethod) && opts.tlsMode == .Plain && !opts.allowPlaintextAuth {
+		return .Err(SmtpError.New(.TlsRequired, "refusing to send credentials over plaintext; use StartTls, ImplicitTls, or explicitly allowPlaintextAuth"))
+	}
+	.Ok(.())
+}
+
+def SmtpConfig {
+	/// Creates secure defaults: STARTTLS on port 587, mandatory certificate verification, 25 MiB limit.
+	pub fun Default() -> SmtpConfig {
+		SmtpConfig{
+			host: "127.0.0.1"
+			port: 587
+			tlsMode: .StartTls
+			serverName: ""
+			rootCaPem: ""
+			authMethod: .None
+			ehloDomain: "localhost"
+			connectTimeoutMs: 10_000
+			readTimeoutMs: 15_000
+			writeTimeoutMs: 15_000
+			limits: SmtpLimits{}
+			allowPlaintextAuth: false
+		}
+	}
+
+	/// Validates every field, including all `SmtpLimits` boundaries.
+	pub fun Validate(self) -> Unit ! SmtpError {
+		ValidateOptions(self)
+	}
+}
+
+def MimeOptions {
+	/// Creates deterministic default MIME builder options with the 25 MiB message limit.
+	pub fun Default() -> MimeOptions {
+		MimeOptions{ boundarySeed: "lin-smtp"; maxMessageBytes: MAX_MESSAGE_BYTES }
+	}
+
+	/// Validates `maxMessageBytes` boundaries and the boundary seed.
+	pub fun Validate(self) -> Unit ! SmtpError {
+		if self.maxMessageBytes < 1 || self.maxMessageBytes > MAX_MESSAGE_BYTES {
+			return .Err(SmtpError.New(.InvalidConfig, "mime option maxMessageBytes: must be between 1 and " + MAX_MESSAGE_BYTES.ToString()))
+		}
+		if HasCrlfNul(self.boundarySeed) {
+			return .Err(SmtpError.New(.InvalidConfig, "mime option boundarySeed: must not contain CR/LF/NUL"))
+		}
+		if self.boundarySeed.Len() > 256 {
+			return .Err(SmtpError.New(.InvalidConfig, "mime option boundarySeed: must be at most 256 bytes"))
+		}
+		.Ok(.())
+	}
+}

@@ -1,0 +1,267 @@
+//! Error reply mapping and options/limits boundary tests (pure, no network).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestErrorReplyMappingMatrix(t: ^testing.Test) {
+	// Greeting error.
+	{
+		var p = t.AssertOk(SmtpProtocol.New(TestOptions(.ImplicitTls), TestOneEnvelope(), [b'x']))
+		let acts = FeedText(var p, "554 Service unavailable\r\n")
+		t.Assert(ActionsText(acts).Contains("<FAIL:protocol>"))
+		match p.Error() {
+			.Some(e) => t.Equal(e.kind, .Protocol)
+			.None => t.Fail("missing error")
+		}
+	}
+	// EHLO error.
+	{
+		var p = t.AssertOk(SmtpProtocol.New(TestOptions(.ImplicitTls), TestOneEnvelope(), [b'x']))
+		_ = FeedText(var p, "220 mock\r\n")
+		let acts = FeedText(var p, "500 Command not recognized\r\n")
+		t.Assert(ActionsText(acts).Contains("<FAIL:protocol>"))
+	}
+	// AUTH failure.
+	{
+		var opts = TestOptions(.ImplicitTls)
+		opts.authMethod = .Plain{ user: "u"; pass: "p" }
+		var p = t.AssertOk(SmtpProtocol.New(opts, TestOneEnvelope(), [b'x']))
+		_ = FeedText(var p, "220 mock\r\n")
+		_ = FeedText(var p, "250-mock\r\n250 AUTH PLAIN\r\n")
+		let acts = FeedText(var p, "535 5.7.8 Authentication credentials invalid\r\n")
+		t.Assert(ActionsText(acts).Contains("<FAIL:auth failed>"))
+	}
+	// RCPT TO rejection maps to RecipientRejected.
+	{
+		var p = t.AssertOk(SmtpProtocol.New(TestOptions(.ImplicitTls), TestOneEnvelope(), [b'x']))
+		_ = FeedText(var p, "220 mock\r\n")
+		_ = FeedText(var p, "250-mock\r\n250 SIZE 100\r\n")
+		_ = FeedText(var p, "250 Ok\r\n")
+		let acts = FeedText(var p, "550 5.1.1 Mailbox unavailable\r\n")
+		t.Assert(ActionsText(acts).Contains("<FAIL:rejected>"))
+		match p.Error() {
+			.Some(e) => t.Assert(e.message.Contains("bob@example.com"))
+			.None => t.Fail("missing error")
+		}
+	}
+	// DATA command rejection and final message rejection.
+	{
+		var p = t.AssertOk(SmtpProtocol.New(TestOptions(.ImplicitTls), TestOneEnvelope(), [b'x']))
+		_ = FeedText(var p, "220 mock\r\n")
+		_ = FeedText(var p, "250-mock\r\n250 SIZE 100\r\n")
+		_ = FeedText(var p, "250 Ok\r\n")
+		_ = FeedText(var p, "250 Ok\r\n")
+		let acts = FeedText(var p, "554 DATA not allowed\r\n")
+		t.Assert(ActionsText(acts).Contains("<FAIL:rejected>"))
+	}
+	{
+		var p = t.AssertOk(SmtpProtocol.New(TestOptions(.ImplicitTls), TestOneEnvelope(), [b'x']))
+		_ = FeedText(var p, "220 mock\r\n")
+		_ = FeedText(var p, "250-mock\r\n250 SIZE 100\r\n")
+		_ = FeedText(var p, "250 Ok\r\n")
+		_ = FeedText(var p, "250 Ok\r\n")
+		_ = FeedText(var p, "354 Go\r\n")
+		let acts = FeedText(var p, "552 Message size exceeds fixed maximum message size\r\n")
+		t.Assert(ActionsText(acts).Contains("<FAIL:rejected>"))
+		t.Assert(!p.Accepted())
+	}
+	// STARTTLS rejected with 454 must never fall back to plaintext commands.
+	{
+		var p = t.AssertOk(SmtpProtocol.New(TestOptions(.StartTls), TestOneEnvelope(), [b'x']))
+		_ = FeedText(var p, "220 mock\r\n")
+		_ = FeedText(var p, "250-mock\r\n250 STARTTLS\r\n")
+		let acts = FeedText(var p, "454 TLS not available\r\n")
+		t.Assert(ActionsText(acts).Contains("<FAIL:tls required>"))
+		t.Assert(!p.TlsEstablished())
+	}
+	// Oversized reply and malformed reply during Feed.
+	{
+		var opts = TestOptions(.ImplicitTls)
+		opts.limits.maxLineBytes = 64
+		var p = t.AssertOk(SmtpProtocol.New(opts, TestOneEnvelope(), [b'x']))
+		let bigLine = "250-" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n"
+		let acts = FeedText(var p, bigLine)
+		t.Assert(ActionsText(acts).Contains("<FAIL:limit exceeded>"))
+	}
+	{
+		var p = t.AssertOk(SmtpProtocol.New(TestOptions(.ImplicitTls), TestOneEnvelope(), [b'x']))
+		let acts = FeedText(var p, "not-a-reply\r\n")
+		t.Assert(ActionsText(acts).Contains("<FAIL:protocol>"))
+	}
+	// Error ToString stable prefix.
+	let err = SmtpError.New(.AuthFailed, "bad credentials")
+	t.Equal(err.ToString(), "smtp: bad credentials")
+	t.Equal(err.kind.ToString(), "auth failed")
+}
+
+@Test
+fun TestOptionsAndLimitsBoundaries(t: ^testing.Test) {
+	let defaults = SmtpConfig.Default()
+	t.Equal(defaults.limits.maxMessageBytes, MAX_MESSAGE_BYTES)
+	t.Equal(defaults.limits.maxMessageBytes, 26_214_400)
+	t.Equal(defaults.port, 587)
+	t.Assert(defaults.tlsMode == .StartTls)
+	t.Assert(SmtpConfig.Default().Validate().IsOk())
+
+	// maxMessageBytes boundary: 0, -1, MAX+1 invalid; 1 and MAX valid.
+	{
+		var o = SmtpConfig.Default()
+		o.limits.maxMessageBytes = 0
+		match o.Validate() {
+			.Ok(_) => t.Fail("maxMessageBytes=0 must fail")
+			.Err(e) => t.Equal(e.kind, .InvalidConfig)
+		}
+		o.limits.maxMessageBytes = -1
+		t.Assert(o.Validate().IsErr())
+		o.limits.maxMessageBytes = MAX_MESSAGE_BYTES + 1
+		t.Assert(o.Validate().IsErr())
+		o.limits.maxMessageBytes = MAX_MESSAGE_BYTES
+		t.Assert(o.Validate().IsOk())
+		o.limits.maxMessageBytes = 1
+		t.Assert(o.Validate().IsOk())
+	}
+	// Reply/recipient limit boundaries.
+	{
+		var o = SmtpConfig.Default()
+		o.limits.maxLineBytes = 3
+		t.Assert(o.Validate().IsErr())
+		o.limits.maxLineBytes = 4
+		t.Assert(o.Validate().IsOk())
+		o.limits.maxLineBytes = MAX_LINE_BYTES_LIMIT
+		t.Assert(o.Validate().IsOk())
+		o.limits.maxLineBytes = MAX_LINE_BYTES_LIMIT + 1
+		t.Assert(o.Validate().IsErr())
+		o = SmtpConfig.Default()
+		o.limits.maxReplyLines = 0
+		t.Assert(o.Validate().IsErr())
+		o.limits.maxReplyLines = 1
+		t.Assert(o.Validate().IsOk())
+		o.limits.maxReplyLines = MAX_REPLY_LINES_LIMIT
+		t.Assert(o.Validate().IsOk())
+		o.limits.maxReplyLines = MAX_REPLY_LINES_LIMIT + 1
+		t.Assert(o.Validate().IsErr())
+		o = SmtpConfig.Default()
+		o.limits.maxRecipients = 0
+		t.Assert(o.Validate().IsErr())
+		o.limits.maxRecipients = 1
+		t.Assert(o.Validate().IsOk())
+		o.limits.maxRecipients = MAX_RECIPIENTS
+		t.Assert(o.Validate().IsOk())
+		o.limits.maxRecipients = MAX_RECIPIENTS + 1
+		t.Assert(o.Validate().IsErr())
+	}
+	// Port and timeouts.
+	{
+		var o = SmtpConfig.Default()
+		o.port = 0
+		t.Assert(o.Validate().IsErr())
+		o.port = 65536
+		t.Assert(o.Validate().IsErr())
+		o.port = 65535
+		t.Assert(o.Validate().IsOk())
+		o.connectTimeoutMs = 0
+		t.Assert(o.Validate().IsErr())
+		o.connectTimeoutMs = 600_001
+		t.Assert(o.Validate().IsErr())
+		o.readTimeoutMs = 0
+		t.Assert(o.Validate().IsErr())
+		o.writeTimeoutMs = 0
+		t.Assert(o.Validate().IsErr())
+	}
+	// Credential pairing/validation and plaintext auth refusal.
+	{
+		var o = SmtpConfig.Default()
+		o.authMethod = .Plain{ user: "u"; pass: "" }
+		t.Assert(o.Validate().IsErr())
+		o.authMethod = .Plain{ user: "u"; pass: "p" }
+		o.tlsMode = .Plain
+		match o.Validate() {
+			.Ok(_) => t.Fail("plaintext auth must be refused by default")
+			.Err(e) => t.Equal(e.kind, .TlsRequired)
+		}
+		o.allowPlaintextAuth = true
+		t.Assert(o.Validate().IsOk())
+		o.tlsMode = .StartTls
+		t.Assert(o.Validate().IsOk())
+	}
+	// Static option injection is rejected.
+	{
+		var o = SmtpConfig.Default()
+		o.ehloDomain = "localhost\r\nMAIL FROM:<x@y>"
+		t.Assert(o.Validate().IsErr())
+		o = SmtpConfig.Default()
+		o.host = "127.0.0.1\0evil"
+		t.Assert(o.Validate().IsErr())
+		o = SmtpConfig.Default()
+		o.serverName = "localhost\nX"
+		t.Assert(o.Validate().IsErr())
+	}
+	// MimeOptions boundaries.
+	{
+		let m0 = MimeOptions{ boundarySeed: "x"; maxMessageBytes: 0 }
+		t.Assert(m0.Validate().IsErr())
+		let mMax = MimeOptions{ boundarySeed: "x"; maxMessageBytes: MAX_MESSAGE_BYTES }
+		t.Assert(mMax.Validate().IsOk())
+		let mOver = MimeOptions{ boundarySeed: "x"; maxMessageBytes: MAX_MESSAGE_BYTES + 1 }
+		t.Assert(mOver.Validate().IsErr())
+		let mBadSeed = MimeOptions{ boundarySeed: "a\r\nb"; maxMessageBytes: 1024 }
+		t.Assert(mBadSeed.Validate().IsErr())
+	}
+	// Protocol New message size boundary: exact max passes, max+1 fails.
+	{
+		var opts = TestOptions(.ImplicitTls)
+		opts.limits.maxMessageBytes = 64
+		let exact = List[U8].WithCapacity(64)
+		var i: I64 = 0
+		for i < 64 {
+			exact.Push(b'a')
+			i += 1
+		}
+		t.Assert(SmtpProtocol.New(opts, TestOneEnvelope(), exact).IsOk())
+		let over = List[U8].WithCapacity(65)
+		over.AppendSlice(exact.AsSlice())
+		over.Push(b'a')
+		match SmtpProtocol.New(opts, TestOneEnvelope(), over) {
+			.Ok(_) => t.Fail("message of max+1 must fail")
+			.Err(e) => t.Equal(e.kind, .LimitExceeded)
+		}
+	}
+	// Envelope limits: 100 recipients pass, 101 rejected.
+	{
+		let r100: List[String] = []
+		var i: I64 = 0
+		for i < 100 {
+			r100.Push("user" + i.ToString() + "@example.com")
+			i += 1
+		}
+		let env100 = Envelope{ from: "a@example.com"; recipients: r100 }
+		t.Assert(ValidateEnvelope(env100).IsOk())
+		let r101 = List[String].WithCapacity(101)
+		r101.AppendSlice(r100.AsSlice())
+		r101.Push("user100@example.com")
+		let env101 = Envelope{ from: "a@example.com"; recipients: r101 }
+		match ValidateEnvelope(env101) {
+			.Ok(_) => t.Fail("101 recipients must fail")
+			.Err(e) => t.Equal(e.kind, .LimitExceeded)
+		}
+		let emptyRcpts: List[String] = []
+		let envEmpty = Envelope{ from: "a@example.com"; recipients: emptyRcpts }
+		t.Assert(ValidateEnvelope(envEmpty).IsErr())
+	}
+	// Configurable maxRecipients boundary through protocol validation: 1 passes, 2 fails.
+	{
+		var o2 = TestOptions(.ImplicitTls)
+		o2.limits.maxRecipients = 1
+		let oneRcpt: List[String] = ["bob@example.com"]
+		let envOne = Envelope{ from: "alice@example.com"; recipients: oneRcpt }
+		t.Assert(SmtpProtocol.New(o2, envOne, [b'x']).IsOk())
+		let twoRcpts: List[String] = ["bob@example.com", "carol@example.com"]
+		let envTwo = Envelope{ from: "alice@example.com"; recipients: twoRcpts }
+		match SmtpProtocol.New(o2, envTwo, [b'x']) {
+			.Ok(_) => t.Fail("recipients above maxRecipients must fail")
+			.Err(e) => t.Equal(e.kind, .LimitExceeded)
+		}
+	}
+}

@@ -1,0 +1,213 @@
+//! Unified plaintext / TLS 1.3 SMTP transport (`Transport`) over `std.net`.
+//!
+//! TLS is mandatory for implicit SMTPS and STARTTLS upgrades, always verifies the
+//! certificate chain and hostname (`serverName` or `host`), and never falls back
+//! to plaintext after a handshake failure.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.time
+import tls
+
+/// Active SMTP wire transport: plaintext TCP or verified TLS 1.3 over TCP.
+pub enum Transport {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+}
+
+fun MapIoError(op: String, e: io.IoError) -> SmtpError {
+	if e.kind == .TimedOut {
+		return SmtpError.New(.Timeout, op + " timed out: " + e.ToString())
+	}
+	SmtpError.New(.Io, op + " failed: " + e.ToString())
+}
+
+fun MapTlsError(op: String, msg: String) -> SmtpError {
+	if msg.Contains("timed out") {
+		return SmtpError.New(.Timeout, op + " timed out: " + msg)
+	}
+	SmtpError.New(.Io, op + " failed: " + msg)
+}
+
+def Transport {
+	/// Returns `true` when this transport is protected by TLS 1.3.
+	pub fun IsTls(self) -> Bool {
+		match self {
+			.Plain(_) => false
+			.Tls(_) => true
+		}
+	}
+
+	/// Performs a verified TLS 1.3 client handshake over a plaintext transport and
+	/// replaces it in place with `Transport.Tls`. Verification is mandatory.
+	pub fun UpgradeTls(var self, opts: SmtpConfig) -> Unit ! SmtpError {
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				let verifyName = if opts.serverName.Len() > 0 { opts.serverName } else { opts.host }
+				var cfg = tls.TlsClientConfig.Default()
+				cfg.serverName = verifyName
+				cfg.insecureSkipVerify = false
+				cfg.readTimeoutMs = opts.readTimeoutMs
+				cfg.writeTimeoutMs = opts.writeTimeoutMs
+				if opts.rootCaPem.Len() > 0 {
+					match cfg.AddRootCaPem(opts.rootCaPem) {
+						.Ok(_) => {}
+						.Err(e) => {
+							tcp.Close()
+							return .Err(SmtpError.New(.InvalidConfig, "invalid TLS root CA PEM: " + e))
+						}
+					}
+				}
+				match tls.TlsClient.Handshake(tcp, verifyName, cfg) {
+					.Ok(stream) => {
+						*self = Transport.Tls(stream)
+						.Ok(.())
+					}
+					.Err(e) => {
+						tcp.Close()
+						if e.Contains("timed out") {
+							.Err(SmtpError.New(.Timeout, "TLS handshake timed out: " + e))
+						} else {
+							.Err(SmtpError.New(.TlsError, "TLS handshake failed: " + e))
+						}
+					}
+				}
+			}
+			.Tls(_) => .Err(SmtpError.New(.Protocol, "TLS transport already active"))
+		}
+	}
+
+	/// Reads up to `max` bytes into `buf`, appending them. Returns `0` on clean EOF.
+	pub fun ReadInto(var self, buf: List[U8], max: I64) -> I64 ! SmtpError {
+		if max < 0 { return .Err(SmtpError.New(.InvalidConfig, "negative read limit")) }
+		if max == 0 { return .Ok(0) }
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				let res = tcp.Read(buf, max)
+				*self = Transport.Plain(tcp)
+				match res {
+					.Ok(n) => .Ok(n)
+					.Err(e) => .Err(MapIoError("SMTP read", e))
+				}
+			}
+			.Tls(s) => {
+				var ts = s
+				let res = ts.Read(max)
+				*self = Transport.Tls(ts)
+				match res {
+					.Ok(chunk) => {
+						if chunk.Len() > 0 {
+							buf.AppendSlice(chunk.AsSlice())
+						}
+						.Ok(chunk.Len())
+					}
+					.Err(msg) => .Err(MapTlsError("SMTP TLS read", msg))
+				}
+			}
+		}
+	}
+
+	/// Writes all bytes of `data` (looping over partial plaintext writes; TLS fragments internally).
+	pub fun WriteBytes(var self, data: List[U8]) -> Unit ! SmtpError {
+		if data.Len() == 0 { return .Ok(.()) }
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				let bytes = data.AsSlice()
+				var pos: I64 = 0
+				for pos < bytes.Len() {
+					let chunk = bytes[pos..bytes.Len()]
+					match tcp.Write(chunk) {
+						.Ok(n) => {
+							if n <= 0 {
+								*self = Transport.Plain(tcp)
+								return .Err(SmtpError.New(.Io, "SMTP write returned 0 bytes"))
+							}
+							pos += n
+						}
+						.Err(e) => {
+							*self = Transport.Plain(tcp)
+							return .Err(MapIoError("SMTP write", e))
+						}
+					}
+				}
+				*self = Transport.Plain(tcp)
+				.Ok(.())
+			}
+			.Tls(s) => {
+				var ts = s
+				let res = ts.WriteAll(data)
+				*self = Transport.Tls(ts)
+				match res {
+					.Ok(_) => .Ok(.())
+					.Err(msg) => .Err(MapTlsError("SMTP TLS write", msg))
+				}
+			}
+		}
+	}
+
+	/// Closes the underlying stream (idempotent).
+	pub fun Close(var self) {
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				tcp.Close()
+			}
+			.Tls(s) => {
+				var ts = s
+				ts.Close()
+				*self = Transport.Tls(ts)
+			}
+		}
+	}
+}
+
+/// Resolves `opts.host`, connects TCP with bounded timeout, and performs a verified
+/// TLS 1.3 handshake for implicit SMTPS (`ImplicitTls`). STARTTLS/plaintext modes
+/// return a plaintext TCP transport; STARTTLS is driven by the protocol state machine.
+pub fun ConnectTransport(opts: SmtpConfig) -> Transport ! SmtpError {
+	try opts.Validate()
+	let ips = match net.Resolve(opts.host) {
+		.Ok(addrs) => addrs
+		.Err(e) => return .Err(SmtpError.New(.Io, "failed to resolve host '" + opts.host + "': " + e.ToString()))
+	}
+	if ips.Len() == 0 {
+		return .Err(SmtpError.New(.Io, "no addresses resolved for host '" + opts.host + "'"))
+	}
+	let connectOpts = net.ConnectOptions{
+		timeout: time.Duration.FromMillis(opts.connectTimeoutMs)
+		noDelay: true
+		keepAlive: false
+	}
+	var lastErr = ""
+	for ip in ips {
+		let addr = net.SocketAddr.New(ip, opts.port as U16)
+		match net.TcpStream.ConnectWith(addr, connectOpts) {
+			.Ok(s) => {
+				var tcp = s
+				tcp.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
+				tcp.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
+				_ = tcp.SetNoDelay(true)
+				var transport = Transport.Plain(tcp)
+				if opts.tlsMode == .ImplicitTls {
+					match transport.UpgradeTls(opts) {
+						.Ok(_) => return .Ok(transport)
+						.Err(e) => {
+							transport.Close()
+							return .Err(e)
+						}
+					}
+				}
+				return .Ok(transport)
+			}
+			.Err(e) => {
+				lastErr = e.ToString()
+			}
+		}
+	}
+	.Err(SmtpError.New(.Io, "failed to connect to " + opts.host + ":" + opts.port.ToString() + ": " + lastErr))
+}

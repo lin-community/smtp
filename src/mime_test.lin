@@ -1,0 +1,555 @@
+//! MIME RFC 5322 builder tests: base64/CRLF/boundary roundtrips, injection matrix, limits.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.encoding
+import std.strings
+import std.testing
+
+fun MimeTestString(bytes: List[U8]) -> String {
+	String.FromBytes(bytes.AsSlice())
+}
+
+fun BaseMessage() -> Email {
+	let to: List[String] = ["bob@example.com"]
+	let cc: List[String] = []
+	let bcc: List[String] = []
+	let atts: List[Attachment] = []
+	let hdrs: List[Header] = []
+	Email{
+		from: "alice@example.com"
+		to: to
+		cc: cc
+		bcc: bcc
+		replyTo: ""
+		subject: "Hello"
+		text: "Hello world\n"
+		html: ""
+		attachments: atts
+		headers: hdrs
+		date: ""
+	}
+}
+
+fun AssertOnlyCrlf(t: ^testing.Test, s: String) {
+	let b = s.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == b'\n' {
+			if i == 0 || b[i - 1] != b'\r' {
+				t.Fail("found bare LF in MIME output")
+				return
+			}
+		}
+		if c == b'\r' {
+			if i + 1 >= b.Len() || b[i + 1] != b'\n' {
+				t.Fail("found bare CR in MIME output")
+				return
+			}
+		}
+		i += 1
+	}
+}
+
+fun ExtractBetween(t: ^testing.Test, s: String, startMarker: String, endMarker: String) -> String {
+	let startOpt = s.IndexOf(startMarker)
+	let start = match startOpt {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing marker: " + startMarker)
+			return ""
+		}
+	}
+	let from = start + startMarker.Len()
+	let rest = s.Slice(from, s.Len())
+	let relOpt = rest.IndexOf(endMarker)
+	let rel = match relOpt {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing end marker: " + endMarker)
+			return ""
+		}
+	}
+	s.Slice(from, from + rel)
+}
+
+fun ExtractBoundaryAfter(t: ^testing.Test, s: String, contentTypePrefix: String) -> String {
+	let idx = match s.IndexOf(contentTypePrefix) {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing content type: " + contentTypePrefix)
+			return ""
+		}
+	}
+	let from = idx + contentTypePrefix.Len()
+	let rest = s.Slice(from, s.Len())
+	let qStart = match rest.IndexOf("boundary=\"") {
+		.Some(v) => v + 10
+		.None => {
+			t.Fail("missing boundary parameter")
+			return ""
+		}
+	}
+	let after = rest.Slice(qStart, rest.Len())
+	let qEnd = match after.IndexOf("\"") {
+		.Some(v) => v
+		.None => {
+			t.Fail("unterminated boundary parameter")
+			return ""
+		}
+	}
+	after.Slice(0, qEnd)
+}
+
+fun StripCrlf(s: String) -> String {
+	let sb = StringBuilder.New()
+	let b = s.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c != b'\r' && c != b'\n' {
+			sb.AppendByte(c)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun MaxBase64LineLength(s: String) -> I64 {
+	let b = s.Bytes()
+	var i: I64 = 0
+	var cur: I64 = 0
+	var maxLen: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == b'\r' {
+			if cur > maxLen {
+				maxLen = cur
+			}
+			cur = 0
+		} else if c != b'\n' {
+			cur += 1
+		}
+		i += 1
+	}
+	if cur > maxLen {
+		maxLen = cur
+	}
+	maxLen
+}
+
+@Test
+fun TestMimeTextOnlyAndHtmlOnly(t: ^testing.Test) {
+	let msg = BaseMessage()
+	let out = t.AssertOk(BuildMime(msg))
+	let s = MimeTestString(out)
+	AssertOnlyCrlf(t, s)
+	t.Assert(s.StartsWith("From: alice@example.com\r\n"))
+	t.Assert(s.Contains("To: bob@example.com\r\n"))
+	t.Assert(s.Contains("Subject: Hello\r\n"))
+	t.Assert(s.Contains("MIME-Version: 1.0\r\n"))
+	t.Assert(s.Contains("Content-Type: text/plain; charset=utf-8\r\n"))
+	t.Assert(s.Contains("Content-Transfer-Encoding: 8bit\r\n"))
+	t.Assert(s.Contains("\r\n\r\nHello world\r\n"))
+	t.Assert(s.EndsWith("\r\n"))
+
+	var msgHtml = BaseMessage()
+	msgHtml.text = ""
+	msgHtml.html = "<p>Hello<br>HTML</p>\n"
+	let outHtml = t.AssertOk(BuildMime(msgHtml))
+	let sHtml = MimeTestString(outHtml)
+	AssertOnlyCrlf(t, sHtml)
+	t.Assert(sHtml.Contains("Content-Type: text/html; charset=utf-8\r\n"))
+	t.Assert(sHtml.Contains("<p>Hello<br>HTML</p>\r\n"))
+}
+
+@Test
+fun TestMimeAlternativeTextHtml(t: ^testing.Test) {
+	var msg = BaseMessage()
+	msg.text = "plain \n body\n"
+	msg.html = "<b>html</b>\n"
+	let out = t.AssertOk(BuildMime(msg))
+	let s = MimeTestString(out)
+	AssertOnlyCrlf(t, s)
+	t.Assert(s.Contains("Content-Type: multipart/alternative; boundary=\""))
+	let boundary = ExtractBoundaryAfter(t, s, "Content-Type: multipart/alternative; ")
+	t.Assert(boundary.Len() > 0)
+	t.Assert(s.Contains("--" + boundary + "\r\n"))
+	t.Assert(s.Contains("Content-Type: text/plain; charset=utf-8\r\n"))
+	t.Assert(s.Contains("Content-Type: text/html; charset=utf-8\r\n"))
+	t.Assert(s.Contains("--" + boundary + "--\r\n"))
+	t.Assert(!s.Contains("multipart/mixed"))
+}
+
+@Test
+fun TestMimeAttachmentBase64CrlfBoundaryRoundtrip(t: ^testing.Test) {
+	var msg = BaseMessage()
+	msg.text = "See attached\r\n"
+	msg.html = "<p>See attached</p>\r\n"
+	let data = List[U8].WithCapacity(1000)
+	var i: I64 = 0
+	for i < 1000 {
+		data.Push(((i * 37 + 11) % 256) as U8)
+		i += 1
+	}
+	let att = Attachment{
+		filename: "report.bin"
+		contentType: "application/octet-stream"
+		data: data
+	}
+	msg.attachments.Push(att)
+	let out = t.AssertOk(BuildMime(msg))
+	let s = MimeTestString(out)
+	AssertOnlyCrlf(t, s)
+	t.Assert(s.Contains("Content-Type: multipart/mixed; boundary=\""))
+	let mixedBoundary = ExtractBoundaryAfter(t, s, "Content-Type: multipart/mixed; ")
+	t.Assert(s.Contains("Content-Type: multipart/alternative; boundary=\""))
+	let altBoundary = ExtractBoundaryAfter(t, s, "Content-Type: multipart/alternative; ")
+	t.Assert(mixedBoundary != altBoundary)
+	t.Assert(s.Contains("Content-Disposition: attachment; filename=\"report.bin\"\r\n"))
+	t.Assert(s.Contains("Content-Transfer-Encoding: base64\r\n"))
+	t.Assert(s.Contains("--" + mixedBoundary + "--\r\n"))
+	t.Assert(s.EndsWith("\r\n"))
+
+	// Extract the base64 payload between headers and the next boundary, then decode it.
+	let b64Raw = ExtractBetween(t, s, "Content-Transfer-Encoding: base64\r\n\r\n", "\r\n--")
+	t.Assert(MaxBase64LineLength(b64Raw) <= 76)
+	t.Assert(MaxBase64LineLength(b64Raw) > 0)
+	let clean = StripCrlf(b64Raw)
+	let decoded = t.AssertOk(encoding.Base64Decode(clean))
+	t.Equal(decoded.Len(), data.Len())
+	var j: I64 = 0
+	for j < data.Len() {
+		if decoded[j] != data[j] {
+			t.Fail("base64 attachment roundtrip mismatch at byte " + j.ToString())
+			return
+		}
+		j += 1
+	}
+}
+
+@Test
+fun TestMimeEmptyAttachmentAndEscapedFilename(t: ^testing.Test) {
+	var msg = BaseMessage()
+	let emptyData: List[U8] = []
+	let att = Attachment{ filename: "a\"b\\c.txt"; contentType: "text/plain"; data: emptyData }
+	msg.attachments.Push(att)
+	let out = t.AssertOk(BuildMime(msg))
+	let s = MimeTestString(out)
+	AssertOnlyCrlf(t, s)
+	t.Assert(s.Contains("filename=\"a\\\"b\\\\c.txt\""))
+	let mixedBoundary = ExtractBoundaryAfter(t, s, "Content-Type: multipart/mixed; ")
+	t.Assert(s.Contains("--" + mixedBoundary + "--\r\n"))
+	t.Assert(s.EndsWith("\r\n"))
+}
+
+@Test
+fun TestMimeCustomHeadersBccAndEnvelope(t: ^testing.Test) {
+	var msg = BaseMessage()
+	let cc: List[String] = ["carol@example.com"]
+	let bcc: List[String] = ["dave@example.com"]
+	msg.cc = cc
+	msg.bcc = bcc
+	msg.replyTo = "reply@example.com"
+	msg.date = "Tue, 23 Dec 2026 10:00:00 +0000"
+	msg.headers.Push(Header{ name: "X-Trace"; value: "abc-123" })
+	let env = t.AssertOk(EnvelopeFromMessage(msg))
+	t.Equal(env.from, "alice@example.com")
+	t.Equal(env.recipients.Len(), 3)
+	t.Equal(env.recipients[0], "bob@example.com")
+	t.Equal(env.recipients[1], "carol@example.com")
+	t.Equal(env.recipients[2], "dave@example.com")
+	let out = t.AssertOk(BuildMime(msg))
+	let s = MimeTestString(out)
+	t.Assert(s.Contains("Cc: carol@example.com\r\n"))
+	t.Assert(s.Contains("Reply-To: reply@example.com\r\n"))
+	t.Assert(s.Contains("Date: Tue, 23 Dec 2026 10:00:00 +0000\r\n"))
+	t.Assert(s.Contains("X-Trace: abc-123\r\n"))
+	// Bcc recipients are envelope-only and must never appear in message headers.
+	t.Assert(!s.Contains("Bcc:"))
+	t.Assert(!s.Contains("dave@example.com"))
+}
+
+@Test
+fun TestMimeBoundaryCollisionAvoidance(t: ^testing.Test) {
+	var msg = BaseMessage()
+	let candAlt = GenerateBoundary("collide|alt", 0)
+	let candMixed = GenerateBoundary("collide|mixed", 0)
+	msg.text = "body contains " + candAlt + " and " + candMixed + "\r\n"
+	msg.html = "<p>html</p>\r\n"
+	let data = List[U8].WithCapacity(32)
+	data.AppendSlice("payload".Bytes())
+	msg.attachments.Push(Attachment{
+		filename: "a.bin"
+		contentType: "application/octet-stream"
+		data: data
+	})
+	let opts = MimeOptions{ boundarySeed: "collide"; maxMessageBytes: MAX_MESSAGE_BYTES }
+	let out = t.AssertOk(BuildMimeWithOptions(msg, opts))
+	let s = MimeTestString(out)
+	let altBoundary = ExtractBoundaryAfter(t, s, "Content-Type: multipart/alternative; ")
+	let mixedBoundary = ExtractBoundaryAfter(t, s, "Content-Type: multipart/mixed; ")
+	t.Assert(altBoundary != candAlt)
+	t.Assert(mixedBoundary != candMixed)
+	t.Assert(altBoundary != mixedBoundary)
+	t.Assert(altBoundary.StartsWith("=_LinSmtp_"))
+	t.Assert(mixedBoundary.StartsWith("=_LinSmtp_"))
+}
+
+@Test
+fun TestHeaderInjectionMatrix(t: ^testing.Test) {
+	// Subject injection bytes.
+	let subjects: List[String] = ["Hello\r\nBcc: evil@example.com", "Hello\nBcc: evil@example.com", "Hello\rBcc: evil@example.com", "Hello\0World"]
+	var si: I64 = 0
+	for si < subjects.Len() {
+		var msg = BaseMessage()
+		msg.subject = subjects[si]
+		match BuildMime(msg) {
+			.Ok(_) => t.Fail("injected subject must be rejected")
+			.Err(e) => t.Equal(e.kind, .HeaderInjection)
+		}
+		si += 1
+	}
+	// Header name/value injection.
+	{
+		var msg = BaseMessage()
+		msg.headers.Push(Header{ name: "X-Ok"; value: "bad\r\nRCPT TO:<evil@example.com>" })
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		msg.headers.Push(Header{ name: "X-Bad\r\nBcc"; value: "x" })
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		msg.headers.Push(Header{ name: "X Bad"; value: "x" })
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		msg.headers.Push(Header{ name: "X:Bad"; value: "x" })
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		msg.headers.Push(Header{ name: "X-Nul"; value: "a\0b" })
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		msg.headers.Push(Header{ name: "X-Tab"; value: "a\tb" })
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+	}
+	// Reserved structural header spoofing.
+	{
+		var msg = BaseMessage()
+		msg.headers.Push(Header{ name: "Subject"; value: "spoofed" })
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		msg.headers.Push(Header{ name: "content-type"; value: "text/html" })
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		msg.headers.Push(Header{ name: "FROM"; value: "evil@example.com" })
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+	}
+	// Envelope address injection matrix.
+	let badAddrs: List[String] = ["alice@example.com\r\nRCPT TO:<evil@example.com>", "alice@example.com\nX", "alice@example.com\rX", "alice@example.com\0X"]
+	var ai: I64 = 0
+	for ai < badAddrs.Len() {
+		let bad = badAddrs[ai]
+		var msg = BaseMessage()
+		msg.from = bad
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		let toBad: List[String] = [bad]
+		msg.to = toBad
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		let rcpts: List[String] = [bad]
+		let env = Envelope{ from: "alice@example.com"; recipients: rcpts }
+		t.Equal(t.AssertErr(ValidateEnvelope(env)).kind, .HeaderInjection)
+		ai += 1
+	}
+	// Cc / Bcc / Reply-To / Date / attachment metadata injection.
+	{
+		var msg = BaseMessage()
+		let ccBad: List[String] = ["carol@example.com\r\nX"]
+		msg.cc = ccBad
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		let bccBad: List[String] = ["dave@example.com\0X"]
+		msg.bcc = bccBad
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		msg.replyTo = "reply@example.com\r\nX"
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		msg.date = "Tue\r\nX: y"
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		let emptyData: List[U8] = []
+		msg.attachments.Push(Attachment{ filename: "a\nb.txt"; contentType: "text/plain"; data: emptyData })
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+		msg = BaseMessage()
+		msg.attachments.Push(Attachment{
+			filename: "a.txt"
+			contentType: "text/plain\r\nX: y"
+			data: emptyData
+		})
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
+	}
+	// Non-injection malformed inputs: missing '@', empty recipients, NUL in body.
+	{
+		var msg = BaseMessage()
+		msg.from = "not-an-address"
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .InvalidAddress)
+		msg = BaseMessage()
+		let none: List[String] = []
+		msg.to = none
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .InvalidConfig)
+		msg = BaseMessage()
+		msg.text = "body\0with nul"
+		t.Equal(t.AssertErr(BuildMime(msg)).kind, .InvalidConfig)
+	}
+}
+
+@Test
+fun TestMimeMessageSizeLimitBoundaries(t: ^testing.Test) {
+	let msg = BaseMessage()
+	let baseOpts = MimeOptions{ boundarySeed: "limit"; maxMessageBytes: MAX_MESSAGE_BYTES }
+	let built = t.AssertOk(BuildMimeWithOptions(msg, baseOpts))
+	let exactOpts = MimeOptions{ boundarySeed: "limit"; maxMessageBytes: built.Len() }
+	let exact = t.AssertOk(BuildMimeWithOptions(msg, exactOpts))
+	t.Equal(exact.Len(), built.Len())
+	let overOpts = MimeOptions{ boundarySeed: "limit"; maxMessageBytes: built.Len() - 1 }
+	match BuildMimeWithOptions(msg, overOpts) {
+		.Ok(_) => t.Fail("size limit + 1 must fail")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+	// Invalid option boundaries fail before building.
+	let zeroOpts = MimeOptions{ boundarySeed: "limit"; maxMessageBytes: 0 }
+	match BuildMimeWithOptions(msg, zeroOpts) {
+		.Ok(_) => t.Fail("maxMessageBytes=0 must fail")
+		.Err(e) => t.Equal(e.kind, .InvalidConfig)
+	}
+	let overCeiling = MimeOptions{ boundarySeed: "limit"; maxMessageBytes: MAX_MESSAGE_BYTES + 1 }
+	match BuildMimeWithOptions(msg, overCeiling) {
+		.Ok(_) => t.Fail("maxMessageBytes above hard cap must fail")
+		.Err(e) => t.Equal(e.kind, .InvalidConfig)
+	}
+	// Base64 expansion pushes a raw-small attachment over the configured limit.
+	var bigAttMsg = BaseMessage()
+	let attData = List[U8].WithCapacity(900)
+	var i: I64 = 0
+	for i < 900 {
+		attData.Push(b'A')
+		i += 1
+	}
+	bigAttMsg.attachments.Push(Attachment{
+		filename: "big.bin"
+		contentType: "application/octet-stream"
+		data: attData
+	})
+	let tight = MimeOptions{ boundarySeed: "limit"; maxMessageBytes: 1000 }
+	match BuildMimeWithOptions(bigAttMsg, tight) {
+		.Ok(_) => t.Fail("base64 expansion must be caught by maxMessageBytes")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+	// Per-attachment early limit check.
+	var hugeAttMsg = BaseMessage()
+	let hugeData = List[U8].WithCapacity(2048)
+	i = 0
+	for i < 2048 {
+		hugeData.Push(b'Z')
+		i += 1
+	}
+	hugeAttMsg.attachments.Push(Attachment{
+		filename: "huge.bin"
+		contentType: "application/octet-stream"
+		data: hugeData
+	})
+	let smallLimit = MimeOptions{ boundarySeed: "limit"; maxMessageBytes: 1024 }
+	match BuildMimeWithOptions(hugeAttMsg, smallLimit) {
+		.Ok(_) => t.Fail("oversized attachment must fail")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+}
+
+@Test
+fun TestStressLargeMimeAttachmentRoundTrip(t: ^testing.Test) {
+	let size: I64 = 65_536
+	let data = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		data.Push(((i * 31 + 17) % 256) as U8)
+		i += 1
+	}
+	var msg = BaseMessage()
+	msg.text = "large attachment stress\n"
+	msg.html = "<p>large attachment stress</p>\n"
+	msg.attachments.Push(Attachment{
+		filename: "payload-64k.bin"
+		contentType: "application/octet-stream"
+		data: data
+	})
+	let opts = MimeOptions{ boundarySeed: "stress"; maxMessageBytes: MAX_MESSAGE_BYTES }
+	var total: I64 = 0
+	var iter: I64 = 0
+	for iter < 64 {
+		let out = t.AssertOk(BuildMimeWithOptions(msg, opts))
+		t.Assert(out.Len() > size)
+		AssertOnlyCrlf(t, MimeTestString(out))
+		total += out.Len()
+		iter += 1
+	}
+	t.Assert(total > size * 64)
+
+	// Full decode roundtrip of the 64 KiB base64 payload.
+	let out = t.AssertOk(BuildMimeWithOptions(msg, opts))
+	let s = MimeTestString(out)
+	let b64Raw = ExtractBetween(t, s, "Content-Transfer-Encoding: base64\r\n\r\n", "\r\n--")
+	let clean = StripCrlf(b64Raw)
+	let decoded = t.AssertOk(encoding.Base64Decode(clean))
+	t.Equal(decoded.Len(), data.Len())
+	var checksum: I64 = 0
+	i = 0
+	for i < decoded.Len() {
+		if decoded[i] != data[i] {
+			t.Fail("large attachment roundtrip mismatch at byte " + i.ToString())
+			return
+		}
+		checksum += decoded[i] as I64
+		i += 1
+	}
+	t.Assert(checksum > 0)
+}
+
+@Test
+fun TestMimeRfc2047Utf8SubjectEncodeDecodeRoundTrip(t: ^testing.Test) {
+	let subject = "你好，Lin SMTP 邮件主题"
+	var msg = BaseMessage()
+	msg.subject = subject
+	let out = t.AssertOk(BuildMime(msg))
+	let s = MimeTestString(out)
+	AssertOnlyCrlf(t, s)
+	t.Assert(s.Contains("Subject: =?UTF-8?B?"))
+	let encodedLine = ExtractBetween(t, s, "Subject: ", "\r\nMIME-Version:")
+	t.Equal(encodedLine, EncodeRfc2047Header(subject))
+	t.Equal(t.AssertOk(DecodeRfc2047Header(encodedLine)), subject)
+	// Subject header line must remain ASCII after RFC 2047 encoding.
+	let b = encodedLine.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		t.Assert(b[i] < 0x80u8 || b[i] == b'\r' || b[i] == b'\n' || b[i] == b' ')
+		i += 1
+	}
+
+	// ASCII subjects stay human-readable and decode as-is.
+	var msgAscii = BaseMessage()
+	msgAscii.subject = "Plain ASCII subject"
+	let sAscii = MimeTestString(t.AssertOk(BuildMime(msgAscii)))
+	t.Assert(sAscii.Contains("Subject: Plain ASCII subject\r\n"))
+	t.Equal(EncodeRfc2047Header("Plain"), "Plain")
+	t.Equal(t.AssertOk(DecodeRfc2047Header("Plain")), "Plain")
+
+	// Long UTF-8 subjects split into multiple <=75-char encoded words and fold cleanly.
+	var msgLong = BaseMessage()
+	let longSubject = subject + subject + subject + subject
+	msgLong.subject = longSubject
+	let sLong = MimeTestString(t.AssertOk(BuildMime(msgLong)))
+	AssertOnlyCrlf(t, sLong)
+	let folded = ExtractBetween(t, sLong, "Subject: ", "\r\nMIME-Version:")
+	t.Assert(folded.Contains("?=\r\n =?UTF-8?B?"))
+	t.Equal(t.AssertOk(DecodeRfc2047Header(folded)), longSubject)
+}

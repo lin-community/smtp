@@ -1,0 +1,308 @@
+//! Benchmarks for MIME building, reply parsing, dot-stuffing, and the Sans-IO protocol machine.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchSmtpBytes(n: I64, seed: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(((i * 31 + seed * 17) % 256) as U8)
+		i += 1
+	}
+	out
+}
+
+fun BenchMimeSamples() -> List[MailMessage] {
+	let msgs: List[MailMessage] = []
+	var s: I64 = 0
+	for s < 4 {
+		let data = BenchSmtpBytes(65_536, s + 1)
+		let atts: List[Attachment] = []
+		atts.Push(Attachment{
+			filename: "sample-" + s.ToString() + ".bin"
+			contentType: "application/octet-stream"
+			data: data
+		})
+		let to: List[String] = ["bob@example.com"]
+		let cc: List[String] = []
+		let bcc: List[String] = []
+		let hdrs: List[Header] = []
+		msgs.Push(MailMessage{
+			from: "alice@example.com"
+			to: to
+			cc: cc
+			bcc: bcc
+			replyTo: ""
+			subject: "Benchmark attachment " + s.ToString()
+			text: "Benchmark body variant " + s.ToString() + "\n.second line\n"
+			html: "<p>Benchmark <b>HTML</b> " + s.ToString() + "</p>\n"
+			attachments: atts
+			headers: hdrs
+			date: ""
+		})
+		s += 1
+	}
+	msgs
+}
+
+fun BenchMimeOpts() -> List[MimeOptions] {
+	let opts: List[MimeOptions] = []
+	var s: I64 = 0
+	for s < 4 {
+		opts.Push(MimeOptions{
+			boundarySeed: "bench-" + s.ToString()
+			maxMessageBytes: MAX_MESSAGE_BYTES
+		})
+		s += 1
+	}
+	opts
+}
+
+@Bench
+fun BenchBuildMimeWithAttachment64KB(b: ^testing.Bench) {
+	let msgs = BenchMimeSamples()
+	let opts = BenchMimeOpts()
+	let tick = box 0
+	let sink = box 0
+	b.SetBytes(65_536)
+	b.Iter(() => {
+		let idx = *tick % msgs.Len()
+		*tick = *tick + 1
+		match BuildMimeWithOptions(msgs[idx], opts[idx]) {
+			.Ok(out) => {
+				*sink = *sink + out.Len()
+			}
+			.Err(_) => {
+				*sink = *sink - 1
+			}
+		}
+	})
+	b.Keep(*sink)
+}
+
+fun BenchMimeTextSamples() -> List[MailMessage] {
+	let msgs: List[MailMessage] = []
+	var s: I64 = 0
+	for s < 4 {
+		let to: List[String] = ["bob@example.com"]
+		let cc: List[String] = []
+		let bcc: List[String] = []
+		let atts: List[Attachment] = []
+		let hdrs: List[Header] = [Header{ name: "X-Trace"; value: "bench-" + s.ToString() }]
+		msgs.Push(MailMessage{
+			from: "alice@example.com"
+			to: to
+			cc: cc
+			bcc: bcc
+			replyTo: ""
+			subject: "Text-only benchmark " + s.ToString()
+			text: "Short plaintext body variant " + s.ToString() + "\n.line\n"
+			html: ""
+			attachments: atts
+			headers: hdrs
+			date: ""
+		})
+		s += 1
+	}
+	msgs
+}
+
+@Bench
+fun BenchBuildMimeText(b: ^testing.Bench) {
+	let msgs = BenchMimeTextSamples()
+	let opts = BenchMimeOpts()
+	let tick = box 0
+	let sink = box 0
+	b.Iter(() => {
+		let idx = *tick % msgs.Len()
+		*tick = *tick + 1
+		match BuildMimeWithOptions(msgs[idx], opts[idx]) {
+			.Ok(out) => {
+				*sink = *sink + out.Len()
+			}
+			.Err(_) => {
+				*sink = *sink - 1
+			}
+		}
+	})
+	b.Keep(*sink)
+}
+
+fun BenchReplySamples() -> List[List[U8]] {
+	let samples: List[List[U8]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let sb = StringBuilder.New()
+		sb.Append("250-mock.local ESMTP " + s.ToString() + "\r\n")
+		sb.Append("250-SIZE 26214400\r\n")
+		sb.Append("250-8BITMIME\r\n")
+		sb.Append("250-STARTTLS\r\n")
+		sb.Append("250-AUTH PLAIN LOGIN\r\n")
+		sb.Append("250-ENHANCEDSTATUSCODES\r\n")
+		sb.Append("250-PIPELINING\r\n")
+		sb.Append("250 CHUNKING\r\n")
+		let line = sb.Build()
+		let bytes = List[U8].WithCapacity(line.Len())
+		bytes.AppendSlice(line.Bytes())
+		samples.Push(bytes)
+		s += 1
+	}
+	samples
+}
+
+@Bench
+fun BenchParseMultiLineReply(b: ^testing.Bench) {
+	let samples = BenchReplySamples()
+	let tick = box 0
+	let sink = box 0
+	b.Iter(() => {
+		let idx = *tick % samples.Len()
+		*tick = *tick + 1
+		match TryParseReply(samples[idx].AsSlice(), SmtpLimits.Default()) {
+			.Ok(parsedOpt) => {
+				match parsedOpt {
+					.Some(parsed) => {
+						*sink = *sink + parsed.end + parsed.reply.code + parsed.reply.lines.Len()
+					}
+					.None => {
+						*sink = *sink - 1
+					}
+				}
+			}
+			.Err(_) => {
+				*sink = *sink - 1
+			}
+		}
+	})
+	b.Keep(*sink)
+}
+
+fun BenchDotStuffSamples() -> List[List[U8]] {
+	let samples: List[List[U8]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let sb = StringBuilder.New()
+		var line: I64 = 0
+		for line < 2048 {
+			if (line + s) % 5 == 0 {
+				sb.Append(".dot-leading-line-" + line.ToString() + " payload " + s.ToString())
+			} else {
+				sb.Append("regular-line-" + line.ToString() + " payload " + s.ToString())
+			}
+			sb.Append("\r\n")
+			line += 1
+		}
+		let text = sb.Build()
+		let bytes = List[U8].WithCapacity(text.Len())
+		bytes.AppendSlice(text.Bytes())
+		samples.Push(bytes)
+		s += 1
+	}
+	samples
+}
+
+@Bench
+fun BenchDotStuff64KB(b: ^testing.Bench) {
+	let samples = BenchDotStuffSamples()
+	let tick = box 0
+	let sink = box 0
+	b.SetBytes(samples[0].Len())
+	b.Iter(() => {
+		let idx = *tick % samples.Len()
+		*tick = *tick + 1
+		let encoded = EncodeData(samples[idx])
+		*sink = *sink + encoded.Len()
+	})
+	b.Keep(*sink)
+}
+
+fun BenchProtoOpts() -> SmtpOptions {
+	var opts = SmtpOptions.Default()
+	opts.tlsMode = .ImplicitTls
+	opts
+}
+
+fun BenchProtoMessages() -> List[List[U8]] {
+	let msgs: List[List[U8]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let sb = StringBuilder.New()
+		sb.Append("Subject: Bench " + s.ToString() + "\r\n\r\n")
+		var line: I64 = 0
+		for line < 24 {
+			sb.Append(".line-" + line.ToString() + "-variant-" + s.ToString() + " data\r\n")
+			line += 1
+		}
+		let text = sb.Build()
+		let bytes = List[U8].WithCapacity(text.Len())
+		bytes.AppendSlice(text.Bytes())
+		msgs.Push(bytes)
+		s += 1
+	}
+	msgs
+}
+
+fun BenchProtoReplies() -> List[List[U8]] {
+	let texts: List[String] = ["220 mock ESMTP\r\n", "250-mock\r\n250-SIZE 26214400\r\n250 8BITMIME\r\n", "250 2.1.0 Ok\r\n", "250 2.1.5 Ok\r\n", "354 Go\r\n", "250 2.0.0 Queued\r\n", "221 Bye\r\n"]
+	let replies: List[List[U8]] = []
+	var i: I64 = 0
+	for i < texts.Len() {
+		let bytes = List[U8].WithCapacity(texts[i].Len())
+		bytes.AppendSlice(texts[i].Bytes())
+		replies.Push(bytes)
+		i += 1
+	}
+	replies
+}
+
+@Bench
+fun BenchProtocolTranscriptStateMachine(b: ^testing.Bench) {
+	let opts = BenchProtoOpts()
+	let msgs = BenchProtoMessages()
+	let replies = BenchProtoReplies()
+	let rcpts: List[String] = ["bob@example.com"]
+	let envelope = Envelope{ from: "alice@example.com"; recipients: rcpts }
+	let tick = box 0
+	let sink = box 0
+	b.Iter(() => {
+		let idx = *tick % msgs.Len()
+		*tick = *tick + 1
+		match SmtpProtocol.New(opts, envelope, msgs[idx]) {
+			.Ok(proto0) => {
+				var proto = proto0
+				var acc: I64 = 0
+				var i: I64 = 0
+				for i < replies.Len() {
+					let acts = proto.Feed(replies[i].AsSlice())
+					acc = acc + acts.Len()
+					var ai: I64 = 0
+					for ai < acts.Len() {
+						match acts[ai] {
+							.SendData(data) => {
+								acc = acc + data.Len()
+							}
+							.Failed(_) => {
+								acc = acc - 100000
+							}
+							_ => {}
+						}
+						ai += 1
+					}
+					i += 1
+				}
+				if proto.IsDone() {
+					acc = acc + 1
+				} else {
+					acc = acc - 1
+				}
+				*sink = *sink + acc
+			}
+			.Err(_) => {
+				*sink = *sink - 1
+			}
+		}
+	})
+	b.Keep(*sink)
+}

@@ -1,0 +1,109 @@
+//! Loopback SMTP mock/session E2E tests (plaintext, implicit SMTPS, explicit STARTTLS).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.testing
+import tls
+
+@Test
+fun TestE2ePlaintextLoopbackSend(t: ^testing.Test) {
+	var listener = MockListen(t)
+	let port = listener.Port() as I64
+	let cfg = MockConfigBase(t.AssertOk(MockSelfSigned()))
+	let srvTask = spawn { MockServeOne(listener, cfg) }
+
+	var opts = SmtpConfig.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.tlsMode = .Plain
+	opts.readTimeoutMs = 5000
+	opts.writeTimeoutMs = 5000
+	let msg = MockMessage("plain")
+	let mime = t.AssertOk(BuildMime(msg))
+	t.AssertOk(SendMail(opts, msg))
+	let capture = srvTask.Join()
+	listener.Close()
+	t.Assert(!capture.failed, "mock server should complete cleanly")
+	t.Assert(!capture.usedTls)
+	t.Equal(capture.commands[0], "EHLO localhost")
+	t.Assert(CommandsContain(capture.commands, "MAIL FROM:<alice@example.com>"))
+	t.Assert(CommandsContain(capture.commands, "RCPT TO:<bob@example.com>"))
+	t.Assert(CommandsContain(capture.commands, "DATA"))
+	t.Assert(CommandsContain(capture.commands, "QUIT"))
+	t.Equal(capture.message, String.FromBytes(mime.AsSlice()))
+	t.Assert(capture.rawData.Contains("..leading dot line\r\n"))
+}
+
+@Test
+fun TestE2eImplicitSmtpsTls13(t: ^testing.Test) {
+	let srvCfg = t.AssertOk(MockSelfSigned())
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = MockListen(t)
+	let port = listener.Port() as I64
+	var cfg = MockConfigBase(srvCfg)
+	cfg.implicitTls = true
+	cfg.authMode = "PLAIN"
+	cfg.expectUser = "user"
+	cfg.expectPass = "pass"
+	let srvTask = spawn { MockServeOne(listener, cfg) }
+
+	var opts = SmtpConfig.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.tlsMode = .ImplicitTls
+	opts.serverName = "localhost"
+	opts.rootCaPem = certPem
+	opts.authMethod = .Plain{ user: "user"; pass: "pass" }
+	opts.readTimeoutMs = 5000
+	opts.writeTimeoutMs = 5000
+	let large = MockLargeMail("smtps-64k")
+	t.AssertOk(SendMail(opts, large.msg))
+	let capture = srvTask.Join()
+	listener.Close()
+	t.Assert(!capture.failed)
+	t.Assert(capture.usedTls)
+	t.Assert(CommandsContain(capture.commands, "AUTH PLAIN " + EncodeAuthPlain("user", "pass")))
+	t.Assert(CommandsContain(capture.commands, "MAIL FROM:<alice@example.com>"))
+	t.Assert(capture.message.Contains("Subject: SMTP E2E smtps-64k\r\n"))
+	t.Assert(capture.message.Contains("filename=\"large.bin\"\r\n"))
+	NetVerifyLargeAttachment(t, capture.message, large.data)
+}
+
+@Test
+fun TestE2eExplicitStartTlsTls13WithAuthLogin(t: ^testing.Test) {
+	let srvCfg = t.AssertOk(MockSelfSigned())
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = MockListen(t)
+	let port = listener.Port() as I64
+	var cfg = MockConfigBase(srvCfg)
+	cfg.startTls = true
+	cfg.authMode = "LOGIN"
+	cfg.expectUser = "user"
+	cfg.expectPass = "pass"
+	let srvTask = spawn { MockServeOne(listener, cfg) }
+
+	var opts = SmtpConfig.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.tlsMode = .StartTls
+	opts.serverName = "localhost"
+	opts.rootCaPem = certPem
+	opts.authMethod = .Login{ user: "user"; pass: "pass" }
+	opts.readTimeoutMs = 5000
+	opts.writeTimeoutMs = 5000
+	let msg = MockMessage("starttls")
+	let mime = t.AssertOk(BuildMime(msg))
+	t.AssertOk(SendMail(opts, msg))
+	let capture = srvTask.Join()
+	listener.Close()
+	t.Assert(!capture.failed)
+	t.Assert(capture.usedTls)
+	t.Equal(capture.commands[0], "EHLO localhost")
+	t.Equal(capture.commands[1], "STARTTLS")
+	t.Equal(capture.commands[2], "EHLO localhost")
+	t.Equal(capture.commands[3], "AUTH LOGIN")
+	t.Equal(capture.commands[4], EncodeAuthLoginText("user"))
+	t.Equal(capture.commands[5], EncodeAuthLoginText("pass"))
+	t.Assert(CommandsContain(capture.commands, "MAIL FROM:<alice@example.com>"))
+	t.Equal(capture.message, String.FromBytes(mime.AsSlice()))
+}

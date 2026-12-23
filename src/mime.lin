@@ -1,0 +1,559 @@
+//! Pure RFC 5322 / MIME message builder for text, HTML, and binary attachments.
+//!
+//! All output uses CRLF line endings. Header/envelope fields reject CR, LF, NUL,
+//! and other control bytes before any byte is emitted. Message size is bounded
+//! by `MimeOptions.maxMessageBytes` (hard ceiling 25 MiB).
+
+import std.encoding
+import std.hash
+import std.strings
+
+const MAX_ATTACHMENTS: I64 = 256
+
+fun IsReservedHeaderName(name: String) -> Bool {
+	let low = name.ToAsciiLower()
+	low == "from" || low == "to" || low == "cc" || low == "bcc" || low == "reply-to" || low == "subject" || low == "date" || low == "mime-version" || low == "content-type" || low == "content-transfer-encoding" || low == "content-disposition" || low == "content-id" || low == "content-description"
+}
+
+fun ValidateEmail(msg: Email) -> Unit ! SmtpError {
+	try ValidateAddress(msg.from)
+	var recipientCount: I64 = msg.to.Len() + msg.cc.Len() + msg.bcc.Len()
+	if recipientCount == 0 {
+		return .Err(SmtpError.New(.InvalidConfig, "message requires at least one recipient"))
+	}
+	if recipientCount > MAX_RECIPIENTS {
+		return .Err(SmtpError.New(.LimitExceeded, "too many recipients (max " + MAX_RECIPIENTS.ToString() + ")"))
+	}
+	var i: I64 = 0
+	for i < msg.to.Len() {
+		try ValidateAddress(msg.to[i])
+		i += 1
+	}
+	i = 0
+	for i < msg.cc.Len() {
+		try ValidateAddress(msg.cc[i])
+		i += 1
+	}
+	i = 0
+	for i < msg.bcc.Len() {
+		try ValidateAddress(msg.bcc[i])
+		i += 1
+	}
+	if msg.replyTo.Len() > 0 {
+		try ValidateAddress(msg.replyTo)
+	}
+	try ValidateHeaderValue("Subject", msg.subject)
+	if msg.date.Len() > 0 {
+		try ValidateHeaderValue("Date", msg.date)
+	}
+	i = 0
+	for i < msg.headers.Len() {
+		let h = msg.headers[i]
+		try ValidateHeaderName(h.name)
+		try ValidateHeaderValue("header " + h.name, h.value)
+		if IsReservedHeaderName(h.name) {
+			return .Err(SmtpError.New(.HeaderInjection, "custom header conflicts with reserved header: " + h.name))
+		}
+		i += 1
+	}
+	if msg.attachments.Len() > MAX_ATTACHMENTS {
+		return .Err(SmtpError.New(.LimitExceeded, "too many attachments (max " + MAX_ATTACHMENTS.ToString() + ")"))
+	}
+	i = 0
+	for i < msg.attachments.Len() {
+		let a = msg.attachments[i]
+		try ValidateAttachmentFilename(a.filename)
+		try ValidateContentType(a.contentType)
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Builds the envelope sender and recipient list (To + Cc + Bcc) from a message.
+pub fun EnvelopeFromMessage(msg: Email) -> Envelope ! SmtpError {
+	try ValidateAddress(msg.from)
+	let recipients: List[String] = []
+	var i: I64 = 0
+	for i < msg.to.Len() {
+		try ValidateAddress(msg.to[i])
+		recipients.Push(msg.to[i])
+		i += 1
+	}
+	i = 0
+	for i < msg.cc.Len() {
+		try ValidateAddress(msg.cc[i])
+		recipients.Push(msg.cc[i])
+		i += 1
+	}
+	i = 0
+	for i < msg.bcc.Len() {
+		try ValidateAddress(msg.bcc[i])
+		recipients.Push(msg.bcc[i])
+		i += 1
+	}
+	if recipients.Len() == 0 {
+		return .Err(SmtpError.New(.InvalidConfig, "message requires at least one recipient"))
+	}
+	if recipients.Len() > MAX_RECIPIENTS {
+		return .Err(SmtpError.New(.LimitExceeded, "too many recipients (max " + MAX_RECIPIENTS.ToString() + ")"))
+	}
+	.Ok(Envelope{ from: msg.from; recipients: recipients })
+}
+
+/// Normalizes body line endings to CRLF and rejects embedded NUL bytes.
+fun NormalizeBody(field: String, s: String) -> List[U8] ! SmtpError {
+	let b = s.Bytes()
+	let out = List[U8].WithCapacity(b.Len() + 16)
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == 0u8 {
+			return .Err(SmtpError.New(.InvalidConfig, field + " contains NUL byte"))
+		}
+		if c == b'\r' || c == b'\n' {
+			if c == b'\r' && i + 1 < b.Len() && b[i + 1] == b'\n' {
+				i += 1
+			}
+			out.Push(b'\r')
+			out.Push(b'\n')
+			i += 1
+		} else {
+			out.Push(c)
+			i += 1
+		}
+	}
+	.Ok(out)
+}
+
+/// Appends `data` as Base64 wrapped at 76 characters per line with CRLF endings.
+fun AppendBase64Wrapped(sb: StringBuilder, data: List[U8]) {
+	if data.Len() == 0 {
+		sb.Append("\r\n")
+		return
+	}
+	let b64 = encoding.Base64Encode(data.AsSlice())
+	let b = b64.Bytes()
+	var pos: I64 = 0
+	for pos < b.Len() {
+		let end = if pos + 76 < b.Len() { pos + 76 } else { b.Len() }
+		sb.AppendSlice(b[pos..end])
+		sb.Append("\r\n")
+		pos = end
+	}
+}
+
+/// Encodes `data` as Base64 wrapped at 76 characters per line with CRLF endings.
+pub fun EncodeBase64Lines(data: List[U8]) -> String {
+	if data.Len() == 0 { return "" }
+	let encodedLen = Base64EncodedLength(data.Len())
+	let sb = StringBuilder.WithCapacity(encodedLen)
+	AppendBase64Wrapped(sb, data)
+	sb.Build()
+}
+
+fun Base64EncodedLength(n: I64) -> I64 {
+	let full = n / 3
+	let rem = n - full * 3
+	let b64Len = full * 4 + (if rem == 0 {
+		0
+	} else if rem == 1 {
+		4
+	} else {
+		4
+	})
+	if b64Len == 0 { return 0 }
+	let lines = (b64Len + 75) / 76
+	b64Len + lines * 2
+}
+
+fun BytesContains(haystack: Slice[U8], needle: Slice[U8]) -> Bool {
+	let n = haystack.Len()
+	let m = needle.Len()
+	if m == 0 || n < m { return false }
+	let first = needle[0]
+	var i: I64 = 0
+	for i + m <= n {
+		if haystack[i] == first {
+			var j: I64 = 1
+			var matched = true
+			for j < m {
+				if haystack[i + j] != needle[j] {
+					matched = false
+					break
+				}
+				j += 1
+			}
+			if matched { return true }
+		}
+		i += 1
+	}
+	false
+}
+
+fun PickBoundary(seed: String, tag: String, haystacks: List[Slice[U8]]) -> String {
+	var counter: I64 = 0
+	var last = ""
+	let fullSeed = seed + "|" + tag
+	for counter < 1024 {
+		let candidate = GenerateBoundary(fullSeed, counter)
+		last = candidate
+		let cb = candidate.Bytes()
+		var collides = false
+		var i: I64 = 0
+		for i < haystacks.Len() {
+			if BytesContains(haystacks[i], cb) {
+				collides = true
+				break
+			}
+			i += 1
+		}
+		if !collides { return candidate }
+		counter += 1
+	}
+	last
+}
+
+fun AppendHeader(sb: StringBuilder, name: String, value: String) {
+	sb.Append(name)
+	sb.Append(": ")
+	sb.Append(value)
+	sb.Append("\r\n")
+}
+
+fun AppendQuotedParam(sb: StringBuilder, value: String) {
+	sb.Append("\"")
+	let b = value.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == b'"' || c == b'\\' {
+			sb.AppendByte(b'\\')
+		}
+		sb.AppendByte(c)
+		i += 1
+	}
+	sb.Append("\"")
+}
+
+fun AppendAddressList(sb: StringBuilder, addrs: List[String]) {
+	var i: I64 = 0
+	for i < addrs.Len() {
+		if i > 0 {
+			sb.Append(", ")
+		}
+		sb.Append(addrs[i])
+		i += 1
+	}
+}
+
+fun AppendBodyBytes(sb: StringBuilder, bytes: Slice[U8]) {
+	if bytes.Len() == 0 {
+		sb.Append("\r\n")
+		return
+	}
+	sb.AppendSlice(bytes)
+	let last = bytes[bytes.Len() - 1]
+	if last != b'\n' {
+		sb.Append("\r\n")
+	}
+}
+
+fun AppendTextPart(sb: StringBuilder, boundary: String, contentType: String, body: Slice[U8]) {
+	sb.Append("--")
+	sb.Append(boundary)
+	sb.Append("\r\n")
+	AppendHeader(sb, "Content-Type", contentType + "; charset=utf-8")
+	AppendHeader(sb, "Content-Transfer-Encoding", "8bit")
+	sb.Append("\r\n")
+	AppendBodyBytes(sb, body)
+}
+
+fun AppendAttachmentPart(sb: StringBuilder, boundary: String, filename: String, contentType: String, data: List[U8]) {
+	sb.Append("--")
+	sb.Append(boundary)
+	sb.Append("\r\n")
+	sb.Append("Content-Type: ")
+	sb.Append(contentType)
+	sb.Append("; name=")
+	AppendQuotedParam(sb, filename)
+	sb.Append("\r\n")
+	sb.Append("Content-Disposition: attachment; filename=")
+	AppendQuotedParam(sb, filename)
+	sb.Append("\r\n")
+	sb.Append("Content-Transfer-Encoding: base64\r\n")
+	sb.Append("\r\n")
+	AppendBase64Wrapped(sb, data)
+}
+
+/// Generates a deterministic 34-character RFC 2046 boundary from `seed` and `counter`.
+pub fun GenerateBoundary(seed: String, counter: I64) -> String {
+	let sb = StringBuilder.New()
+	sb.Append(seed)
+	sb.Append("|")
+	sb.AppendI64(counter)
+	let src = sb.Build()
+	let hex = hash.Sha256Hex(src.Bytes())
+	let out = StringBuilder.WithCapacity(34)
+	out.Append("=_LinSmtp_")
+	out.AppendSlice(hex.Bytes()[0..24])
+	out.Build()
+}
+
+/// RFC 5321 dot-stuffing: normalizes line endings to CRLF, doubles leading dots,
+/// and ensures the result ends with CRLF (empty input returns an empty list).
+pub fun DotStuff(data: List[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(data.Len() + data.Len() / 16 + 8)
+	if data.Len() == 0 { return out }
+	let b = data.AsSlice()
+	var i: I64 = 0
+	var segStart: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == b'\r' || c == b'\n' {
+			if segStart < i && b[segStart] == b'.' {
+				out.Push(b'.')
+			}
+			out.AppendSlice(b[segStart..i])
+			out.Push(b'\r')
+			out.Push(b'\n')
+			if c == b'\r' && i + 1 < b.Len() && b[i + 1] == b'\n' {
+				i += 1
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	if segStart < b.Len() {
+		if b[segStart] == b'.' {
+			out.Push(b'.')
+		}
+		out.AppendSlice(b[segStart..b.Len()])
+		out.Push(b'\r')
+		out.Push(b'\n')
+	} else if out.Len() == 0 || out[out.Len() - 1] != b'\n' {
+		out.Push(b'\r')
+		out.Push(b'\n')
+	}
+	out
+}
+
+/// Encodes a full SMTP DATA payload: dot-stuffed message plus terminating `.\r\n`.
+pub fun EncodeData(data: List[U8]) -> List[U8] {
+	if data.Len() == 0 {
+		let emptyOut: List[U8] = [b'.', b'\r', b'\n']
+		return emptyOut
+	}
+	let out = DotStuff(data)
+	out.Push(b'.')
+	out.Push(b'\r')
+	out.Push(b'\n')
+	out
+}
+
+/// Reverses `EncodeData`, validating the terminating `.\r\n` and dot-stuffing.
+pub fun DecodeData(encoded: List[U8]) -> List[U8] ! SmtpError {
+	let b = encoded.AsSlice()
+	if b.Len() < 3 {
+		return .Err(SmtpError.New(.Protocol, "dot-stuffed data missing terminator"))
+	}
+	let n = b.Len()
+	if b[n - 3] != b'.' || b[n - 2] != b'\r' || b[n - 1] != b'\n' {
+		return .Err(SmtpError.New(.Protocol, "dot-stuffed data missing .CRLF terminator"))
+	}
+	if n == 3 {
+		let empty: List[U8] = []
+		return .Ok(empty)
+	}
+	let body = b[0..n - 3]
+	if body.Len() < 2 || body[body.Len() - 2] != b'\r' || body[body.Len() - 1] != b'\n' {
+		return .Err(SmtpError.New(.Protocol, "dot-stuffed data missing CRLF before terminator"))
+	}
+	let out = List[U8].WithCapacity(body.Len())
+	var atLineStart = true
+	var i: I64 = 0
+	for i < body.Len() {
+		if atLineStart && body[i] == b'.' {
+			if i + 1 < body.Len() && body[i + 1] == b'.' {
+				i += 1
+			} else {
+				return .Err(SmtpError.New(.Protocol, "illegal single-dot line in dot-stuffed data"))
+			}
+		}
+		let c = body[i]
+		out.Push(c)
+		if c == b'\n' {
+			atLineStart = true
+		} else {
+			atLineStart = false
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Builds a complete RFC 5322 MIME message as raw CRLF bytes using default options.
+pub fun BuildMime(msg: Email) -> List[U8] ! SmtpError {
+	let opts = MimeOptions.Default()
+	BuildMimeWithOptions(msg, opts)
+}
+
+/// Builds a complete RFC 5322 MIME message with explicit boundary seed and message limit.
+pub fun BuildMimeWithOptions(msg: Email, options: MimeOptions) -> List[U8] ! SmtpError {
+	try options.Validate()
+	try ValidateEmail(msg)
+
+	let textBytes = try NormalizeBody("text body", msg.text)
+	let htmlBytes = try NormalizeBody("html body", msg.html)
+	let hasText = msg.text.Len() > 0
+	let hasHtml = msg.html.Len() > 0
+	let hasAttachments = msg.attachments.Len() > 0
+
+	// Early size bound: raw bodies + base64-wrapped attachments must fit before building.
+	var minBytes: I64 = textBytes.Len() + htmlBytes.Len()
+	var i: I64 = 0
+	for i < msg.attachments.Len() {
+		let dataLen = msg.attachments[i].data.Len()
+		if dataLen > options.maxMessageBytes {
+			return .Err(SmtpError.New(.LimitExceeded, "attachment exceeds maxMessageBytes " + options.maxMessageBytes.ToString()))
+		}
+		let encodedLen = Base64EncodedLength(dataLen)
+		if minBytes > options.maxMessageBytes - encodedLen {
+			return .Err(SmtpError.New(.LimitExceeded, "message exceeds maxMessageBytes " + options.maxMessageBytes.ToString()))
+		}
+		minBytes += encodedLen
+		i += 1
+	}
+	if minBytes > options.maxMessageBytes {
+		return .Err(SmtpError.New(.LimitExceeded, "message exceeds maxMessageBytes " + options.maxMessageBytes.ToString()))
+	}
+
+	// Base64 output uses only A-Z a-z 0-9 + / =, while the "_LinSmtp_" boundary prefix
+	// contains '_' and '=', so encoded attachments can never contain a boundary. Only
+	// body text and the previously selected alternative boundary need collision checks.
+	let hay: List[Slice[U8]] = []
+	if hasText {
+		hay.Push(textBytes.AsSlice())
+	}
+	if hasHtml {
+		hay.Push(htmlBytes.AsSlice())
+	}
+
+	let needsAlternative = hasText && hasHtml
+	var altBoundary = ""
+	if needsAlternative {
+		altBoundary = PickBoundary(options.boundarySeed, "alt", hay)
+		hay.Push(altBoundary.Bytes())
+	}
+	var mixedBoundary = ""
+	if hasAttachments {
+		mixedBoundary = PickBoundary(options.boundarySeed, "mixed", hay)
+	}
+
+	var capEst = minBytes + 1024 + msg.attachments.Len() * 256 + msg.headers.Len() * 128
+	let capCeiling = options.maxMessageBytes + 4096
+	if capEst > capCeiling {
+		capEst = capCeiling
+	}
+	if capEst < 4096 {
+		capEst = 4096
+	}
+	let sb = StringBuilder.WithCapacity(capEst)
+	AppendHeader(sb, "From", msg.from)
+	if msg.to.Len() > 0 {
+		sb.Append("To: ")
+		AppendAddressList(sb, msg.to)
+		sb.Append("\r\n")
+	}
+	if msg.cc.Len() > 0 {
+		sb.Append("Cc: ")
+		AppendAddressList(sb, msg.cc)
+		sb.Append("\r\n")
+	}
+	if msg.replyTo.Len() > 0 {
+		AppendHeader(sb, "Reply-To", msg.replyTo)
+	}
+	AppendHeader(sb, "Subject", EncodeRfc2047Header(msg.subject))
+	if msg.date.Len() > 0 {
+		AppendHeader(sb, "Date", msg.date)
+	}
+	i = 0
+	for i < msg.headers.Len() {
+		AppendHeader(sb, msg.headers[i].name, msg.headers[i].value)
+		i += 1
+	}
+	AppendHeader(sb, "MIME-Version", "1.0")
+
+	if hasAttachments {
+		sb.Append("Content-Type: multipart/mixed; boundary=\"")
+		sb.Append(mixedBoundary)
+		sb.Append("\"\r\n\r\n")
+		if hasText || hasHtml {
+			if needsAlternative {
+				sb.Append("--")
+				sb.Append(mixedBoundary)
+				sb.Append("\r\n")
+				sb.Append("Content-Type: multipart/alternative; boundary=\"")
+				sb.Append(altBoundary)
+				sb.Append("\"\r\n\r\n")
+				AppendTextPart(sb, altBoundary, "text/plain", textBytes.AsSlice())
+				AppendTextPart(sb, altBoundary, "text/html", htmlBytes.AsSlice())
+				sb.Append("--")
+				sb.Append(altBoundary)
+				sb.Append("--\r\n")
+			} else if hasText {
+				sb.Append("--")
+				sb.Append(mixedBoundary)
+				sb.Append("\r\n")
+				AppendHeader(sb, "Content-Type", "text/plain; charset=utf-8")
+				AppendHeader(sb, "Content-Transfer-Encoding", "8bit")
+				sb.Append("\r\n")
+				AppendBodyBytes(sb, textBytes.AsSlice())
+			} else {
+				sb.Append("--")
+				sb.Append(mixedBoundary)
+				sb.Append("\r\n")
+				AppendHeader(sb, "Content-Type", "text/html; charset=utf-8")
+				AppendHeader(sb, "Content-Transfer-Encoding", "8bit")
+				sb.Append("\r\n")
+				AppendBodyBytes(sb, htmlBytes.AsSlice())
+			}
+		}
+		i = 0
+		for i < msg.attachments.Len() {
+			AppendAttachmentPart(sb, mixedBoundary, msg.attachments[i].filename, msg.attachments[i].contentType, msg.attachments[i].data)
+			i += 1
+		}
+		sb.Append("--")
+		sb.Append(mixedBoundary)
+		sb.Append("--\r\n")
+	} else if needsAlternative {
+		sb.Append("Content-Type: multipart/alternative; boundary=\"")
+		sb.Append(altBoundary)
+		sb.Append("\"\r\n\r\n")
+		AppendTextPart(sb, altBoundary, "text/plain", textBytes.AsSlice())
+		AppendTextPart(sb, altBoundary, "text/html", htmlBytes.AsSlice())
+		sb.Append("--")
+		sb.Append(altBoundary)
+		sb.Append("--\r\n")
+	} else if hasHtml {
+		AppendHeader(sb, "Content-Type", "text/html; charset=utf-8")
+		AppendHeader(sb, "Content-Transfer-Encoding", "8bit")
+		sb.Append("\r\n")
+		AppendBodyBytes(sb, htmlBytes.AsSlice())
+	} else {
+		AppendHeader(sb, "Content-Type", "text/plain; charset=utf-8")
+		AppendHeader(sb, "Content-Transfer-Encoding", "8bit")
+		sb.Append("\r\n")
+		AppendBodyBytes(sb, textBytes.AsSlice())
+	}
+
+	let built = sb.Build()
+	if built.Len() > options.maxMessageBytes {
+		return .Err(SmtpError.New(.LimitExceeded, "message size " + built.Len().ToString() + " exceeds maxMessageBytes " + options.maxMessageBytes.ToString()))
+	}
+	let out = List[U8].WithCapacity(built.Len())
+	if built.Len() > 0 {
+		out.AppendSlice(built.Bytes())
+	}
+	.Ok(out)
+}

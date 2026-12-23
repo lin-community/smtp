@@ -1,0 +1,555 @@
+//! Loopback TLS 1.3 SMTP mock server helpers and E2E attachment verification helpers.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.encoding
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tls
+
+struct MockConfig {
+	srvCfg: tls.TlsServerConfig
+	implicitTls: Bool
+	startTls: Bool
+	advertiseStartTls: Bool
+	rejectStartTlsCode: I64
+	hangAfterStartTls: Bool
+	authMode: String
+	expectUser: String
+	expectPass: String
+	rejectRecipient: String
+}
+
+struct MockCapture {
+	commands: List[String]
+	message: String
+	rawData: String
+	usedTls: Bool
+	failed: Bool
+}
+
+fun CommandsContain(cmds: List[String], needle: String) -> Bool {
+	var i: I64 = 0
+	for i < cmds.Len() {
+		if cmds[i] == needle { return true }
+		i += 1
+	}
+	false
+}
+
+fun MockConfigBase(srvCfg: tls.TlsServerConfig) -> MockConfig {
+	MockConfig{
+		srvCfg: srvCfg
+		implicitTls: false
+		startTls: false
+		advertiseStartTls: true
+		rejectStartTlsCode: 0
+		hangAfterStartTls: false
+		authMode: ""
+		expectUser: ""
+		expectPass: ""
+		rejectRecipient: ""
+	}
+}
+
+fun MockEmptyCapture(failed: Bool) -> MockCapture {
+	let cmds: List[String] = []
+	MockCapture{
+		commands: cmds
+		message: ""
+		rawData: ""
+		usedTls: false
+		failed: failed
+	}
+}
+
+fun MockConsume(buf: List[U8], count: I64) {
+	if count >= buf.Len() {
+		buf.Clear()
+		return
+	}
+	let rest = List[U8].WithCapacity(buf.Len() - count)
+	rest.AppendSlice(buf.AsSlice()[count..buf.Len()])
+	buf.Clear()
+	buf.AppendSlice(rest.AsSlice())
+}
+
+fun MockWrite(var t: Transport, text: String) -> Bool {
+	let data = List[U8].WithCapacity(text.Len())
+	data.AppendSlice(text.Bytes())
+	match t.WriteBytes(data) {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+fun MockReadLine(var t: Transport, buf: List[U8]) -> ?String {
+	for true {
+		let s = buf.AsSlice()
+		var i: I64 = 0
+		var nl: I64 = -1
+		for i < s.Len() {
+			if s[i] == b'\n' {
+				nl = i
+				break
+			}
+			i += 1
+		}
+		if nl >= 0 {
+			var end = nl
+			if end > 0 && s[end - 1] == b'\r' {
+				end -= 1
+			}
+			let line = String.FromBytes(s[0..end])
+			MockConsume(buf, nl + 1)
+			return .Some(line)
+		}
+		match t.ReadInto(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 { return .None }
+			}
+			.Err(_) => return .None
+		}
+		if buf.Len() > 1_048_576 { return .None }
+	}
+	.None
+}
+
+fun MockReadRawData(var t: Transport, buf: List[U8]) -> List[U8] {
+	for true {
+		let s = buf.AsSlice()
+		if s.Len() >= 3 && s[0] == b'.' && s[1] == b'\r' && s[2] == b'\n' {
+			let enc: List[U8] = [b'.', b'\r', b'\n']
+			MockConsume(buf, 3)
+			return enc
+		}
+		var found: I64 = -1
+		var i: I64 = 0
+		for i + 5 <= s.Len() {
+			if s[i] == b'\r' && s[i + 1] == b'\n' && s[i + 2] == b'.' && s[i + 3] == b'\r' && s[i + 4] == b'\n' {
+				found = i
+				break
+			}
+			i += 1
+		}
+		if found >= 0 {
+			let end = found + 5
+			let enc = List[U8].WithCapacity(end)
+			enc.AppendSlice(s[0..end])
+			MockConsume(buf, end)
+			return enc
+		}
+		match t.ReadInto(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 {
+					let empty: List[U8] = []
+					return empty
+				}
+			}
+			.Err(_) => {
+				let empty: List[U8] = []
+				return empty
+			}
+		}
+		if buf.Len() > 30_000_000 {
+			let empty: List[U8] = []
+			return empty
+		}
+	}
+	let empty: List[U8] = []
+	empty
+}
+
+fun MockHandleConnection(tcp: net.TcpStream, cfg: MockConfig) -> MockCapture {
+	let commands: List[String] = []
+	let buf: List[U8] = []
+	let rawAll: List[U8] = []
+	let messageBytes: List[U8] = []
+	var t = Transport.Plain(tcp)
+	var tlsActive = false
+	var failed = false
+
+	if cfg.implicitTls {
+		match tls.TlsServer.Accept(tcp, cfg.srvCfg) {
+			.Ok(stream) => {
+				t = Transport.Tls(stream)
+				tlsActive = true
+			}
+			.Err(_) => {
+				var c = tcp
+				c.Close()
+				return MockEmptyCapture(true)
+			}
+		}
+	}
+	if !MockWrite(var t, "220 mock.local ESMTP\r\n") {
+		t.Close()
+		return MockEmptyCapture(true)
+	}
+
+	var running = true
+	for running {
+		let lineOpt = MockReadLine(var t, buf)
+		var line = ""
+		let gotLine = match lineOpt {
+			.Some(l) => {
+				line = l
+				true
+			}
+			.None => false
+		}
+		if !gotLine {
+			failed = true
+			break
+		}
+		commands.Push(line)
+		let upper = line.ToAsciiUpper()
+		if upper.StartsWith("EHLO ") {
+			var caps = "250-mock.local\r\n"
+			if cfg.startTls && !tlsActive {
+				if cfg.advertiseStartTls {
+					caps = caps + "250-STARTTLS\r\n"
+				}
+				caps = caps + "250 SIZE 26214400\r\n"
+			} else {
+				if cfg.authMode == "PLAIN" {
+					caps = caps + "250-AUTH PLAIN\r\n"
+				} else if cfg.authMode == "LOGIN" {
+					caps = caps + "250-AUTH LOGIN\r\n"
+				} else if cfg.authMode == "BOTH" {
+					caps = caps + "250-AUTH PLAIN LOGIN\r\n"
+				}
+				caps = caps + "250 SIZE 26214400\r\n"
+			}
+			if !MockWrite(var t, caps) {
+				failed = true
+				break
+			}
+		} else if upper == "STARTTLS" {
+			if cfg.rejectStartTlsCode > 0 {
+				if !MockWrite(var t, cfg.rejectStartTlsCode.ToString() + " TLS not available\r\n") {
+					failed = true
+					break
+				}
+			} else {
+				if !MockWrite(var t, "220 2.0.0 Ready to start TLS\r\n") {
+					failed = true
+					break
+				}
+				if cfg.hangAfterStartTls {
+					time.SleepMillis(300)
+					failed = true
+					break
+				}
+				match tls.TlsServer.Accept(tcp, cfg.srvCfg) {
+					.Ok(stream) => {
+						t = Transport.Tls(stream)
+						tlsActive = true
+					}
+					.Err(_) => {
+						failed = true
+						break
+					}
+				}
+			}
+		} else if upper.StartsWith("AUTH PLAIN") {
+			if (cfg.authMode == "PLAIN" || cfg.authMode == "BOTH") && cfg.expectUser.Len() > 0 {
+				var token = ""
+				if line.Len() > 11 {
+					token = line.Slice(11, line.Len()).Trim()
+				}
+				let expected = EncodeAuthPlain(cfg.expectUser, cfg.expectPass)
+				if token == expected {
+					if !MockWrite(var t, "235 2.7.0 Authentication successful\r\n") {
+						failed = true
+						break
+					}
+				} else {
+					if !MockWrite(var t, "535 5.7.8 Authentication credentials invalid\r\n") {
+						failed = true
+						break
+					}
+				}
+			} else {
+				if !MockWrite(var t, "535 5.7.8 Authentication credentials invalid\r\n") {
+					failed = true
+					break
+				}
+			}
+		} else if upper == "AUTH LOGIN" {
+			if (cfg.authMode == "LOGIN" || cfg.authMode == "BOTH") && cfg.expectUser.Len() > 0 {
+				if !MockWrite(var t, "334 VXNlcm5hbWU6\r\n") {
+					failed = true
+					break
+				}
+				let uOpt = MockReadLine(var t, buf)
+				var u = ""
+				let gotU = match uOpt {
+					.Some(x) => {
+						u = x
+						true
+					}
+					.None => false
+				}
+				if !gotU {
+					failed = true
+					break
+				}
+				commands.Push(u)
+				if !MockWrite(var t, "334 UGFzc3dvcmQ6\r\n") {
+					failed = true
+					break
+				}
+				let pOpt = MockReadLine(var t, buf)
+				var p = ""
+				let gotP = match pOpt {
+					.Some(x) => {
+						p = x
+						true
+					}
+					.None => false
+				}
+				if !gotP {
+					failed = true
+					break
+				}
+				commands.Push(p)
+				if u == EncodeAuthLoginText(cfg.expectUser) && p == EncodeAuthLoginText(cfg.expectPass) {
+					if !MockWrite(var t, "235 2.7.0 Authentication successful\r\n") {
+						failed = true
+						break
+					}
+				} else {
+					if !MockWrite(var t, "535 5.7.8 Authentication credentials invalid\r\n") {
+						failed = true
+						break
+					}
+				}
+			} else {
+				if !MockWrite(var t, "535 5.7.8 Authentication credentials invalid\r\n") {
+					failed = true
+					break
+				}
+			}
+		} else if upper.StartsWith("MAIL FROM:") {
+			if !MockWrite(var t, "250 2.1.0 Ok\r\n") {
+				failed = true
+				break
+			}
+		} else if upper.StartsWith("RCPT TO:") {
+			var reject = false
+			if cfg.rejectRecipient.Len() > 0 && upper.Contains(cfg.rejectRecipient.ToAsciiUpper()) {
+				reject = true
+			}
+			let reply = if reject { "550 5.1.1 Mailbox unavailable\r\n" } else { "250 2.1.5 Ok\r\n" }
+			if !MockWrite(var t, reply) {
+				failed = true
+				break
+			}
+		} else if upper == "DATA" {
+			if !MockWrite(var t, "354 End data with <CR><LF>.<CR><LF>\r\n") {
+				failed = true
+				break
+			}
+			let rawEnc = MockReadRawData(var t, buf)
+			if rawEnc.Len() == 0 {
+				failed = true
+				break
+			}
+			rawAll.AppendSlice(rawEnc.AsSlice())
+			match DecodeData(rawEnc) {
+				.Ok(dec) => {
+					messageBytes.Clear()
+					messageBytes.AppendSlice(dec.AsSlice())
+				}
+				.Err(_) => {
+					failed = true
+					break
+				}
+			}
+			if !MockWrite(var t, "250 2.0.0 Queued\r\n") {
+				failed = true
+				break
+			}
+		} else if upper == "QUIT" {
+			_ = MockWrite(var t, "221 2.0.0 Bye\r\n")
+			break
+		} else {
+			if !MockWrite(var t, "500 Unknown command\r\n") {
+				failed = true
+				break
+			}
+		}
+	}
+	t.Close()
+	MockCapture{
+		commands: commands
+		message: String.FromBytes(messageBytes.AsSlice())
+		rawData: String.FromBytes(rawAll.AsSlice())
+		usedTls: tlsActive
+		failed: failed
+	}
+}
+
+fun MockServeOne(listener: net.TcpListener, cfg: MockConfig) -> MockCapture {
+	let tcpOpt = MockAccept(listener)
+	var tcp = match tcpOpt {
+		.Some(c) => c
+		.None => return MockEmptyCapture(true)
+	}
+	MockHandleConnection(tcp, cfg)
+}
+
+fun MockAccept(listener: net.TcpListener) -> ?net.TcpStream {
+	match listener.Accept() {
+		.Ok(c) => .Some(c)
+		.Err(_) => .None
+	}
+}
+
+fun MockServeMany(listener: net.TcpListener, cfg: MockConfig, count: I64) -> I64 {
+	var ok = 0
+	var i: I64 = 0
+	for i < count {
+		let tcpOpt = MockAccept(listener)
+		var tcp = match tcpOpt {
+			.Some(c) => c
+			.None => break
+		}
+		let cap = MockHandleConnection(tcp, cfg)
+		if !cap.failed {
+			ok += 1
+		}
+		i += 1
+	}
+	ok
+}
+
+fun MockListen(t: ^testing.Test) -> net.TcpListener {
+	t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+}
+
+fun MockSelfSigned() -> tls.TlsServerConfig ! String {
+	tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"])
+}
+
+fun MockMessage(marker: String) -> Email {
+	let to: List[String] = ["bob@example.com"]
+	let cc: List[String] = []
+	let bcc: List[String] = []
+	let hdrs: List[Header] = []
+	let atts: List[Attachment] = []
+	let data = List[U8].WithCapacity(64)
+	var i: I64 = 0
+	for i < 64 {
+		data.Push(((i * 7 + 3) % 256) as U8)
+		i += 1
+	}
+	atts.Push(Attachment{
+		filename: "note.bin"
+		contentType: "application/octet-stream"
+		data: data
+	})
+	Email{
+		from: "alice@example.com"
+		to: to
+		cc: cc
+		bcc: bcc
+		replyTo: ""
+		subject: "SMTP E2E " + marker
+		text: "Hello " + marker + "\n.leading dot line\n"
+		html: "<p>Hello " + marker + "</p>\n"
+		attachments: atts
+		headers: hdrs
+		date: ""
+	}
+}
+
+struct MockLargeMessage {
+	msg: Email
+	data: List[U8]
+}
+
+fun MockLargeMail(marker: String) -> MockLargeMessage {
+	let data = List[U8].WithCapacity(65_536)
+	var i: I64 = 0
+	for i < 65_536 {
+		data.Push(((i * 37 + 11) % 256) as U8)
+		i += 1
+	}
+	let atts: List[Attachment] = []
+	atts.Push(Attachment{
+		filename: "large.bin"
+		contentType: "application/octet-stream"
+		data: data
+	})
+	let to: List[String] = ["bob@example.com"]
+	let cc: List[String] = []
+	let bcc: List[String] = []
+	let hdrs: List[Header] = []
+	let msg = Email{
+		from: "alice@example.com"
+		to: to
+		cc: cc
+		bcc: bcc
+		replyTo: ""
+		subject: "SMTP E2E " + marker
+		text: "Hello " + marker + "\n"
+		html: "<p>Hello " + marker + "</p>\n"
+		attachments: atts
+		headers: hdrs
+		date: ""
+	}
+	MockLargeMessage{ msg: msg; data: data }
+}
+
+fun NetBase64Payload(t: ^testing.Test, message: String) -> String {
+	let marker = "Content-Transfer-Encoding: base64\r\n\r\n"
+	let start = match message.IndexOf(marker) {
+		.Some(v) => v + marker.Len()
+		.None => {
+			t.Fail("captured message missing base64 part")
+			return ""
+		}
+	}
+	let rest = message.Slice(start, message.Len())
+	let rel = match rest.IndexOf("\r\n--") {
+		.Some(v) => v
+		.None => {
+			t.Fail("captured message missing boundary after base64")
+			return ""
+		}
+	}
+	rest.Slice(0, rel)
+}
+
+fun NetStripCrlf(s: String) -> String {
+	let sb = StringBuilder.New()
+	let b = s.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c != b'\r' && c != b'\n' {
+			sb.AppendByte(c)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun NetVerifyLargeAttachment(t: ^testing.Test, message: String, original: List[U8]) {
+	let raw = NetBase64Payload(t, message)
+	let clean = NetStripCrlf(raw)
+	let decoded = t.AssertOk(encoding.Base64Decode(clean))
+	t.Equal(decoded.Len(), original.Len())
+	var i: I64 = 0
+	for i < original.Len() {
+		if decoded[i] != original[i] {
+			t.Fail("E2E 64 KiB attachment mismatch at byte " + i.ToString())
+			return
+		}
+		i += 1
+	}
+}

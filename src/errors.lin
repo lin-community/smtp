@@ -1,0 +1,55 @@
+//! Structured error types for the `smtp` package.
+
+/// Machine-matchable error categories produced by SMTP validation, protocol, and transport layers.
+pub enum SmtpErrorKind {
+	InvalidConfig
+	HeaderInjection
+	InvalidAddress
+	LimitExceeded
+	Protocol
+	AuthFailed
+	TlsRequired
+	TlsError
+	Io
+	Timeout
+	Rejected
+}
+
+def SmtpErrorKind: ToString {
+	/// Returns the canonical lowercase diagnostic name for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid config"
+			.HeaderInjection => "header injection"
+			.InvalidAddress => "invalid address"
+			.LimitExceeded => "limit exceeded"
+			.Protocol => "protocol"
+			.AuthFailed => "auth failed"
+			.TlsRequired => "tls required"
+			.TlsError => "tls error"
+			.Io => "io"
+			.Timeout => "timeout"
+			.Rejected => "rejected"
+		}
+	}
+}
+
+/// Structured SMTP error carrying a machine-matchable `kind` and a concise `message`.
+pub struct SmtpError {
+	pub kind: SmtpErrorKind
+	pub message: String
+}
+
+def SmtpError {
+	/// Creates a new `SmtpError` with `kind` and `message`.
+	pub fun New(kind: SmtpErrorKind, message: String) -> SmtpError {
+		SmtpError{ kind: kind; message: message }
+	}
+}
+
+def SmtpError: ToString {
+	/// Formats this error with the stable `"smtp: "` prefix.
+	pub fun ToString(self) -> String {
+		"smtp: " + self.message
+	}
+}

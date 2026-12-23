@@ -1,0 +1,573 @@
+//! Deterministic Sans-IO SMTP protocol core (no IO, no clock, no globals).
+//!
+//! Handles SMTP multi-line replies (`250-` / `250 `), EHLO capability parsing,
+//! STARTTLS negotiation with anti-downgrade enforcement, PLAIN/LOGIN authentication,
+//! `MAIL FROM` / `RCPT TO` / `DATA` transactions, RFC 5321 dot-stuffing, and
+//! deterministic MIME boundary generation.
+
+import std.encoding
+import std.hash
+import std.strings
+
+/// One complete parsed SMTP reply: numeric status code and text lines (prefix stripped).
+pub struct SmtpReply {
+	pub code: I64
+	pub lines: List[String]
+}
+
+/// A completed reply parse with the number of input bytes consumed.
+pub struct ParsedReply {
+	pub end: I64
+	pub reply: SmtpReply
+}
+
+/// Parsed ESMTP capabilities from an EHLO multi-line reply.
+pub struct SmtpCapabilities {
+	pub startTls: Bool
+	pub authPlain: Bool
+	pub authLogin: Bool
+	pub size: I64
+	pub eightBitMime: Bool
+	pub lines: List[String]
+}
+
+/// Action emitted by the Sans-IO state machine for the IO driver to execute.
+pub enum SmtpAction {
+	SendLine(String)
+	SendData(List[U8])
+	UpgradeTls
+	Done
+	Failed(SmtpError)
+}
+
+enum ProtoStage {
+	AwaitGreeting
+	AwaitEhlo
+	AwaitStartTls
+	AwaitTlsReady
+	AwaitAuthPlain
+	AwaitAuthLoginUser
+	AwaitAuthLoginPass
+	AwaitAuthLoginFinal
+	AwaitMailFrom
+	AwaitRcptTo
+	AwaitData
+	AwaitDataReply
+	AwaitQuit
+	Done
+	Failed
+}
+
+/// Pure SMTP transaction state machine. Feed server bytes, receive driver actions.
+pub struct SmtpProtocol {
+	opts: SmtpConfig
+	envelope: Envelope
+	message: List[U8]
+	stage: ProtoStage
+	replyBuf: List[U8]
+	caps: SmtpCapabilities
+	tlsUpgraded: Bool
+	rcptIndex: I64
+	accepted: Bool
+	authPayload: String
+	authResent: Bool
+	error: ?SmtpError
+}
+
+fun EmptyCapabilities() -> SmtpCapabilities {
+	let emptyLines: List[String] = []
+	SmtpCapabilities{
+		startTls: false
+		authPlain: false
+		authLogin: false
+		size: -1
+		eightBitMime: false
+		lines: emptyLines
+	}
+}
+
+fun DigitValue(b: U8) -> I64 {
+	if b < b'0' || b > b'9' { return -1 }
+	(b - b'0') as I64
+}
+
+/// Attempts to parse one complete SMTP reply from the front of `buf`.
+///
+/// Supports RFC 5321 multi-line replies (`ddd-...` continuation lines terminated
+/// by a `ddd ...` line), enforcing `limits.maxLineBytes` and `limits.maxReplyLines`.
+/// Returns `Ok(None)` when more bytes are required, `Ok(Some(parsed))` when complete,
+/// and `Err` for malformed or oversized replies.
+pub fun TryParseReply(buf: Slice[U8], limits: SmtpLimits) -> ?ParsedReply ! SmtpError {
+	try limits.Validate()
+	if buf.Len() == 0 { return .Ok(.None) }
+	let maxLine = limits.maxLineBytes
+	let maxLines = limits.maxReplyLines
+	var pos: I64 = 0
+	var firstCode: I64 = -1
+	var firstLine = true
+	let lines: List[String] = []
+	for pos < buf.Len() {
+		var nl = pos
+		for nl < buf.Len() && buf[nl] != b'\n' {
+			nl += 1
+		}
+		if nl >= buf.Len() {
+			let partialLen = buf.Len() - pos
+			if partialLen > maxLine + 2 {
+				return .Err(SmtpError.New(.LimitExceeded, "SMTP reply line exceeds maxLineBytes (" + maxLine.ToString() + ")"))
+			}
+			return .Ok(.None)
+		}
+		var lineEnd = nl
+		if lineEnd > pos && buf[lineEnd - 1] == b'\r' {
+			lineEnd -= 1
+		}
+		let lineLen = lineEnd - pos
+		if lineLen > maxLine {
+			return .Err(SmtpError.New(.LimitExceeded, "SMTP reply line exceeds maxLineBytes (" + maxLine.ToString() + ")"))
+		}
+		if lineLen < 4 {
+			return .Err(SmtpError.New(.Protocol, "malformed SMTP reply line (shorter than 4 bytes)"))
+		}
+		let d0 = DigitValue(buf[pos])
+		let d1 = DigitValue(buf[pos + 1])
+		let d2 = DigitValue(buf[pos + 2])
+		if d0 < 0 || d1 < 0 || d2 < 0 {
+			return .Err(SmtpError.New(.Protocol, "malformed SMTP reply status code"))
+		}
+		let code = d0 * 100 + d1 * 10 + d2
+		let sep = buf[pos + 3]
+		if sep != b'-' && sep != b' ' {
+			return .Err(SmtpError.New(.Protocol, "malformed SMTP reply separator"))
+		}
+		if firstLine {
+			firstCode = code
+			firstLine = false
+		} else if code != firstCode {
+			return .Err(SmtpError.New(.Protocol, "SMTP multi-line reply code mismatch"))
+		}
+		if lines.Len() >= maxLines {
+			return .Err(SmtpError.New(.LimitExceeded, "SMTP reply exceeds maxReplyLines (" + maxLines.ToString() + ")"))
+		}
+		let text = if lineLen > 4 { String.FromBytes(buf[pos + 4..lineEnd]) } else { "" }
+		lines.Push(text)
+		let end = nl + 1
+		if sep == b' ' {
+			return .Ok(.Some(ParsedReply{ end: end; reply: SmtpReply{ code: firstCode; lines: lines } }))
+		}
+		pos = end
+	}
+	.Ok(.None)
+}
+
+/// Parses a complete single reply block from `raw`; rejects trailing or incomplete bytes.
+pub fun ParseReplyBlock(raw: String) -> SmtpReply ! SmtpError {
+	let bytes = raw.Bytes()
+	let limits = SmtpLimits.Default()
+	let outcome = try TryParseReply(bytes, limits)
+	match outcome {
+		.Some(parsed) => {
+			if parsed.end != bytes.Len() {
+				return .Err(SmtpError.New(.Protocol, "trailing bytes after SMTP reply"))
+			}
+			.Ok(parsed.reply)
+		}
+		.None => .Err(SmtpError.New(.Protocol, "incomplete SMTP reply"))
+	}
+}
+
+fun HasCapabilityToken(rest: String, token: String) -> Bool {
+	for part in rest.Split(" ") {
+		if part.Trim().ToAsciiUpper() == token { return true }
+	}
+	false
+}
+
+/// Parses EHLO reply lines into boolean/NUMERIC capabilities.
+pub fun ParseCapabilities(reply: SmtpReply) -> SmtpCapabilities {
+	var caps = EmptyCapabilities()
+	let allLines: List[String] = []
+	var idx: I64 = 1
+	for idx < reply.lines.Len() {
+		let rawLine = reply.lines[idx]
+		allLines.Push(rawLine)
+		let upper = rawLine.Trim().ToAsciiUpper()
+		if upper == "STARTTLS" || upper.StartsWith("STARTTLS ") {
+			caps.startTls = true
+		} else if upper.StartsWith("AUTH ") {
+			let rest = upper.Slice(5, upper.Len())
+			if HasCapabilityToken(rest, "PLAIN") {
+				caps.authPlain = true
+			}
+			if HasCapabilityToken(rest, "LOGIN") {
+				caps.authLogin = true
+			}
+		} else if upper.StartsWith("AUTH=") {
+			let rest = upper.Slice(5, upper.Len())
+			if HasCapabilityToken(rest, "PLAIN") {
+				caps.authPlain = true
+			}
+			if HasCapabilityToken(rest, "LOGIN") {
+				caps.authLogin = true
+			}
+		} else if upper == "SIZE" {
+			caps.size = 0
+		} else if upper.StartsWith("SIZE ") {
+			let rest = upper.Slice(5, upper.Len()).Trim()
+			if let .Some(v) = I64.Parse(rest) {
+				if v >= 0 {
+					caps.size = v
+				}
+			}
+		} else if upper == "8BITMIME" {
+			caps.eightBitMime = true
+		}
+		idx += 1
+	}
+	caps.lines = allLines
+	caps
+}
+
+/// RFC 4616 PLAIN initial response Base64 token for `\0username\0password`.
+pub fun EncodeAuthPlain(username: String, password: String) -> String {
+	let raw = List[U8].WithCapacity(username.Len() + password.Len() + 2)
+	raw.Push(0u8)
+	raw.AppendSlice(username.Bytes())
+	raw.Push(0u8)
+	raw.AppendSlice(password.Bytes())
+	encoding.Base64Encode(raw.AsSlice())
+}
+
+/// Encodes an AUTH LOGIN username/password challenge response as Base64.
+pub fun EncodeAuthLoginText(text: String) -> String {
+	encoding.Base64Encode(text.Bytes())
+}
+
+fun ReplyDesc(reply: SmtpReply) -> String {
+	let line = reply.LastLine()
+	if line.Len() == 0 {
+		reply.code.ToString()
+	} else {
+		reply.code.ToString() + " " + line
+	}
+}
+
+def SmtpReply {
+	/// Returns the final text line of this reply (or `""` when empty).
+	pub fun LastLine(self) -> String {
+		if self.lines.Len() == 0 { return "" }
+		self.lines[self.lines.Len() - 1]
+	}
+}
+
+def SmtpProtocol {
+	/// Creates a transaction state machine after validating options, envelope, and size limit.
+	pub fun New(opts: SmtpConfig, envelope: Envelope, message: List[U8]) -> SmtpProtocol ! SmtpError {
+		try opts.Validate()
+		try ValidateEnvelopeWithLimit(envelope, opts.limits.maxRecipients)
+		if message.Len() > opts.limits.maxMessageBytes {
+			return .Err(SmtpError.New(.LimitExceeded, "message size " + message.Len().ToString() + " exceeds maxMessageBytes " + opts.limits.maxMessageBytes.ToString()))
+		}
+		let replyBuf: List[U8] = []
+		.Ok(SmtpProtocol{
+			opts: opts
+			envelope: envelope
+			message: message
+			stage: .AwaitGreeting
+			replyBuf: replyBuf
+			caps: EmptyCapabilities()
+			tlsUpgraded: opts.tlsMode == .ImplicitTls
+			rcptIndex: 0
+			accepted: false
+			authPayload: ""
+			authResent: false
+			error: .None
+		})
+	}
+
+	fun ConsumeReplyBytes(var self, count: I64) {
+		if count >= self.replyBuf.Len() {
+			self.replyBuf.Clear()
+			return
+		}
+		let rest = List[U8].WithCapacity(self.replyBuf.Len() - count)
+		rest.AppendSlice(self.replyBuf.AsSlice()[count..self.replyBuf.Len()])
+		self.replyBuf = rest
+	}
+
+	fun SetFailed(var self, err: SmtpError, actions: List[SmtpAction]) {
+		if self.stage == .Failed { return }
+		self.stage = .Failed
+		self.error = .Some(err)
+		actions.Push(SmtpAction.Failed(err))
+	}
+
+	fun BeginMailFrom(var self, actions: List[SmtpAction]) {
+		actions.Push(SmtpAction.SendLine("MAIL FROM:<" + self.envelope.from + ">\r\n"))
+		self.stage = .AwaitMailFrom
+	}
+
+	fun ContinueAfterEhlo(var self, actions: List[SmtpAction]) {
+		if !AuthHasCredentials(self.opts.authMethod) {
+			self.BeginMailFrom(actions)
+			return
+		}
+		if self.opts.tlsMode != .Plain && !self.tlsUpgraded {
+			let err = SmtpError.New(.TlsRequired, "refusing to authenticate before TLS is established")
+			self.SetFailed(err, actions)
+			return
+		}
+		if self.opts.tlsMode == .Plain && !self.opts.allowPlaintextAuth {
+			let err = SmtpError.New(.TlsRequired, "refusing to send credentials over plaintext")
+			self.SetFailed(err, actions)
+			return
+		}
+		match self.opts.authMethod {
+			.None => {
+				self.BeginMailFrom(actions)
+			}
+			.Plain{ user; pass } => {
+				if !self.caps.authPlain {
+					let err = SmtpError.New(.AuthFailed, "server does not advertise AUTH PLAIN")
+					self.SetFailed(err, actions)
+					return
+				}
+				self.authPayload = EncodeAuthPlain(user, pass)
+				self.authResent = false
+				actions.Push(SmtpAction.SendLine("AUTH PLAIN " + self.authPayload + "\r\n"))
+				self.stage = .AwaitAuthPlain
+			}
+			.Login{ user: _; pass: _ } => {
+				if !self.caps.authLogin {
+					let err = SmtpError.New(.AuthFailed, "server does not advertise AUTH LOGIN")
+					self.SetFailed(err, actions)
+					return
+				}
+				actions.Push(SmtpAction.SendLine("AUTH LOGIN\r\n"))
+				self.stage = .AwaitAuthLoginUser
+			}
+		}
+	}
+
+	fun HandleReply(var self, reply: SmtpReply, actions: List[SmtpAction]) {
+		match self.stage {
+			.AwaitGreeting => {
+				if reply.code != 220 {
+					self.SetFailed(SmtpError.New(.Protocol, "unexpected greeting: " + ReplyDesc(reply)), actions)
+					return
+				}
+				actions.Push(SmtpAction.SendLine("EHLO " + self.opts.ehloDomain + "\r\n"))
+				self.stage = .AwaitEhlo
+			}
+			.AwaitEhlo => {
+				if reply.code != 250 {
+					self.SetFailed(SmtpError.New(.Protocol, "EHLO failed: " + ReplyDesc(reply)), actions)
+					return
+				}
+				self.caps = ParseCapabilities(reply)
+				if self.opts.tlsMode == .StartTls && !self.tlsUpgraded {
+					if !self.caps.startTls {
+						self.SetFailed(SmtpError.New(.TlsRequired, "server did not advertise STARTTLS; refusing plaintext downgrade"), actions)
+						return
+					}
+					actions.Push(SmtpAction.SendLine("STARTTLS\r\n"))
+					self.stage = .AwaitStartTls
+				} else {
+					self.ContinueAfterEhlo(actions)
+				}
+			}
+			.AwaitStartTls => {
+				if reply.code != 220 {
+					self.SetFailed(SmtpError.New(.TlsRequired, "server rejected STARTTLS (" + reply.code.ToString() + "); refusing plaintext downgrade"), actions)
+					return
+				}
+				// RFC 3207: discard any buffered plaintext bytes before the TLS handshake.
+				self.replyBuf.Clear()
+				self.stage = .AwaitTlsReady
+				actions.Push(SmtpAction.UpgradeTls)
+			}
+			.AwaitTlsReady => {}
+			.AwaitAuthPlain => {
+				if reply.code == 235 {
+					self.BeginMailFrom(actions)
+				} else if reply.code == 334 && !self.authResent {
+					self.authResent = true
+					actions.Push(SmtpAction.SendLine(self.authPayload + "\r\n"))
+				} else {
+					self.SetFailed(SmtpError.New(.AuthFailed, "AUTH PLAIN failed: " + ReplyDesc(reply)), actions)
+				}
+			}
+			.AwaitAuthLoginUser => {
+				if reply.code == 334 {
+					actions.Push(SmtpAction.SendLine(EncodeAuthLoginText(AuthUsername(self.opts.authMethod)) + "\r\n"))
+					self.stage = .AwaitAuthLoginPass
+				} else if reply.code == 235 {
+					self.BeginMailFrom(actions)
+				} else {
+					self.SetFailed(SmtpError.New(.AuthFailed, "AUTH LOGIN user challenge failed: " + ReplyDesc(reply)), actions)
+				}
+			}
+			.AwaitAuthLoginPass => {
+				if reply.code == 334 {
+					actions.Push(SmtpAction.SendLine(EncodeAuthLoginText(AuthPassword(self.opts.authMethod)) + "\r\n"))
+					self.stage = .AwaitAuthLoginFinal
+				} else {
+					self.SetFailed(SmtpError.New(.AuthFailed, "AUTH LOGIN password challenge failed: " + ReplyDesc(reply)), actions)
+				}
+			}
+			.AwaitAuthLoginFinal => {
+				if reply.code == 235 {
+					self.BeginMailFrom(actions)
+				} else {
+					self.SetFailed(SmtpError.New(.AuthFailed, "AUTH LOGIN failed: " + ReplyDesc(reply)), actions)
+				}
+			}
+			.AwaitMailFrom => {
+				if reply.code != 250 {
+					self.SetFailed(SmtpError.New(.Rejected, "MAIL FROM rejected: " + ReplyDesc(reply)), actions)
+					return
+				}
+				self.rcptIndex = 0
+				actions.Push(SmtpAction.SendLine("RCPT TO:<" + self.envelope.recipients[0] + ">\r\n"))
+				self.stage = .AwaitRcptTo
+			}
+			.AwaitRcptTo => {
+				if reply.code != 250 && reply.code != 251 {
+					let rcpt = self.envelope.recipients[self.rcptIndex]
+					self.SetFailed(SmtpError.New(.Rejected, "RCPT TO <" + rcpt + "> rejected: " + ReplyDesc(reply)), actions)
+					return
+				}
+				self.rcptIndex += 1
+				if self.rcptIndex < self.envelope.recipients.Len() {
+					let nextRcpt = self.envelope.recipients[self.rcptIndex]
+					actions.Push(SmtpAction.SendLine("RCPT TO:<" + nextRcpt + ">\r\n"))
+				} else {
+					actions.Push(SmtpAction.SendLine("DATA\r\n"))
+					self.stage = .AwaitData
+				}
+			}
+			.AwaitData => {
+				if reply.code != 354 {
+					self.SetFailed(SmtpError.New(.Rejected, "DATA rejected: " + ReplyDesc(reply)), actions)
+					return
+				}
+				actions.Push(SmtpAction.SendData(EncodeData(self.message)))
+				self.stage = .AwaitDataReply
+			}
+			.AwaitDataReply => {
+				if reply.code != 250 {
+					self.SetFailed(SmtpError.New(.Rejected, "message rejected: " + ReplyDesc(reply)), actions)
+					return
+				}
+				self.accepted = true
+				actions.Push(SmtpAction.SendLine("QUIT\r\n"))
+				self.stage = .AwaitQuit
+			}
+			.AwaitQuit => {
+				self.stage = .Done
+				actions.Push(SmtpAction.Done)
+			}
+			.Done => {}
+			.Failed => {}
+		}
+	}
+
+	/// Feeds raw server bytes into the machine and returns all resulting actions.
+	///
+	/// Bytes received for awaiting the TLS handshake (`AwaitTlsReady`) are never
+	/// parsed as plaintext SMTP, preventing STARTTLS downgrade splicing.
+	pub fun Feed(var self, data: Slice[U8]) -> List[SmtpAction] {
+		let actions: List[SmtpAction] = []
+		if self.stage == .Done || self.stage == .Failed || self.stage == .AwaitTlsReady {
+			return actions
+		}
+		if data.Len() > 0 {
+			self.replyBuf.AppendSlice(data)
+		}
+		for true {
+			if self.stage == .Done || self.stage == .Failed || self.stage == .AwaitTlsReady {
+				break
+			}
+			let outcome = match TryParseReply(self.replyBuf.AsSlice(), self.opts.limits) {
+				.Ok(v) => v
+				.Err(e) => {
+					self.SetFailed(e, actions)
+					break
+				}
+			}
+			let parsed = match outcome {
+				.Some(p) => p
+				.None => break
+			}
+			self.ConsumeReplyBytes(parsed.end)
+			self.HandleReply(parsed.reply, actions)
+		}
+		actions
+	}
+
+	/// Called by the IO driver after the TLS 1.3 handshake completes; emits post-upgrade `EHLO`.
+	pub fun OnTlsEstablished(var self) -> List[SmtpAction] {
+		let actions: List[SmtpAction] = []
+		if self.stage != .AwaitTlsReady {
+			self.SetFailed(SmtpError.New(.Protocol, "TLS established in unexpected SMTP stage"), actions)
+			return actions
+		}
+		self.tlsUpgraded = true
+		self.replyBuf.Clear()
+		self.caps = EmptyCapabilities()
+		self.stage = .AwaitEhlo
+		actions.Push(SmtpAction.SendLine("EHLO " + self.opts.ehloDomain + "\r\n"))
+		actions
+	}
+
+	/// Returns `true` once the server accepted the DATA transaction.
+	pub fun Accepted(self) -> Bool {
+		self.accepted
+	}
+
+	/// Returns `true` when the SMTP session reached graceful completion (QUIT done).
+	pub fun IsDone(self) -> Bool {
+		self.stage == .Done
+	}
+
+	/// Returns `true` when the machine entered a terminal failure state.
+	pub fun IsFailed(self) -> Bool {
+		self.stage == .Failed
+	}
+
+	/// Returns the terminal error if the machine failed.
+	pub fun Error(self) -> ?SmtpError {
+		self.error
+	}
+
+	/// Returns `true` after STARTTLS upgraded or when implicit TLS was configured.
+	pub fun TlsEstablished(self) -> Bool {
+		self.tlsUpgraded
+	}
+
+	/// Returns the parsed EHLO capabilities for the current connection.
+	pub fun Capabilities(self) -> SmtpCapabilities {
+		self.caps
+	}
+
+	/// Returns a stable string name for the current protocol stage (diagnostics/tests).
+	pub fun StageName(self) -> String {
+		match self.stage {
+			.AwaitGreeting => "await_greeting"
+			.AwaitEhlo => "await_ehlo"
+			.AwaitStartTls => "await_starttls"
+			.AwaitTlsReady => "await_tls_ready"
+			.AwaitAuthPlain => "await_auth_plain"
+			.AwaitAuthLoginUser => "await_auth_login_user"
+			.AwaitAuthLoginPass => "await_auth_login_pass"
+			.AwaitAuthLoginFinal => "await_auth_login_final"
+			.AwaitMailFrom => "await_mail_from"
+			.AwaitRcptTo => "await_rcpt_to"
+			.AwaitData => "await_data"
+			.AwaitDataReply => "await_data_reply"
+			.AwaitQuit => "await_quit"
+			.Done => "done"
+			.Failed => "failed"
+		}
+	}
+}

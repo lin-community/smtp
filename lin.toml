@@ -1,0 +1,11 @@
+[package]
+name = "smtp"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Pure-Lin SMTP client with Sans-IO protocol state machine, plaintext/SMTPS/STARTTLS transport over tls, PLAIN/LOGIN auth, and RFC 5322 MIME builder for text, HTML, and attachments."
+description_zh = "纯 Lin 实现的 SMTP 客户端：Sans-IO 协议状态机、基于 tls 的明文/SMTPS/STARTTLS 传输、PLAIN/LOGIN 认证，以及支持文本、HTML 与附件的 RFC 5322 MIME 构建器。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/tls" = ">=0.2.0"
