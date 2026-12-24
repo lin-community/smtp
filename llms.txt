@@ -1,0 +1,105 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Thin `std.net` SMTP client shell driving the Sans-IO protocol machine.
+- `pub struct SmtpClient { /* private fields */ }` — Reusable SMTP client configuration wrapper.
+- `pub fun SendRawMail(options: SmtpConfig, envelope: Envelope, mime: List[U8]) -> Result[Unit,SmtpError]` — Sends one prepared envelope + raw RFC 5322 message using a fresh connection.
+- `pub fun SendMail(options: SmtpConfig, msg: Email) -> Result[Unit,SmtpError]` — One-shot send: validates options/message, builds MIME, connects, authenticates, and sends.
+- `pub fun Send(options: SmtpConfig, msg: Email) -> Result[Unit,SmtpError]` — One-shot `SendMail` alias matching the concise client entry point.
+- `pub fun SmtpClient.New(options: SmtpConfig) -> Result[SmtpClient,SmtpError]` — Creates a client after validating options (including the 25 MiB ceiling and TLS policy).
+- `pub fun SmtpClient.Options(self) -> SmtpConfig` — Returns the immutable options associated with this client.
+- `pub fun SmtpClient.Send(self, msg: Email) -> Result[Unit,SmtpError]` — Sends a `MailMessage` using a fresh connection (MIME built with the configured limit).
+- `pub fun SmtpClient.SendMime(self, envelope: Envelope, mime: List[U8]) -> Result[Unit,SmtpError]` — Sends a pre-built MIME byte payload with an explicit envelope.
+- `pub enum SmtpErrorKind { InvalidConfig HeaderInjection InvalidAddress LimitExceeded Protocol AuthFailed TlsRequired TlsError Io Timeout Rejected }` — Machine-matchable error categories produced by SMTP validation, protocol, and transport layers.
+- `pub fun SmtpErrorKind.ToString(self) -> String` — Returns the canonical lowercase diagnostic name for this error kind.
+- `pub struct SmtpError { pub kind: SmtpErrorKind pub message: String }` — Structured SMTP error carrying a machine-matchable `kind` and a concise `message`.
+- `pub fun SmtpError.New(kind: SmtpErrorKind, message: String) -> SmtpError` — Creates a new `SmtpError` with `kind` and `message`.
+- `pub fun SmtpError.ToString(self) -> String` — Formats this error with the stable `"smtp: "` prefix.
+- `pub fun EnvelopeFromMessage(msg: Email) -> Result[Envelope,SmtpError]` — Builds the envelope sender and recipient list (To + Cc + Bcc) from a message.
+- `pub fun EncodeBase64Lines(data: List[U8]) -> String` — Encodes `data` as Base64 wrapped at 76 characters per line with CRLF endings.
+- `pub fun GenerateBoundary(seed: String, counter: I64) -> String` — Generates a deterministic 34-character RFC 2046 boundary from `seed` and `counter`.
+- `pub fun DotStuff(data: List[U8]) -> List[U8]` — RFC 5321 dot-stuffing: normalizes line endings to CRLF, doubles leading dots,
+- `pub fun EncodeData(data: List[U8]) -> List[U8]` — Encodes a full SMTP DATA payload: dot-stuffed message plus terminating `.\r\n`.
+- `pub fun DecodeData(encoded: List[U8]) -> Result[List[U8],SmtpError]` — Reverses `EncodeData`, validating the terminating `.\r\n` and dot-stuffing.
+- `pub fun BuildMime(msg: Email) -> Result[List[U8],SmtpError]` — Builds a complete RFC 5322 MIME message as raw CRLF bytes using default options.
+- `pub fun BuildMimeWithOptions(msg: Email, options: MimeOptions) -> Result[List[U8],SmtpError]` — Builds a complete RFC 5322 MIME message with explicit boundary seed and message limit.
+- `pub struct SmtpReply { pub code: I64 pub lines: List[String] }` — One complete parsed SMTP reply: numeric status code and text lines (prefix stripped).
+- `pub struct ParsedReply { pub end: I64 pub reply: SmtpReply }` — A completed reply parse with the number of input bytes consumed.
+- `pub struct SmtpCapabilities { pub startTls: Bool pub authPlain: Bool pub authLogin: Bool pub size: I64 pub eightBitMime: Bool pub lines: List[String] }` — Parsed ESMTP capabilities from an EHLO multi-line reply.
+- `pub enum SmtpAction { SendLine(String) SendData(List[U8]) UpgradeTls Done Failed(SmtpError) }` — Action emitted by the Sans-IO state machine for the IO driver to execute.
+- `pub struct SmtpProtocol { /* private fields */ }` — Pure SMTP transaction state machine. Feed server bytes, receive driver actions.
+- `pub fun TryParseReply(buf: Slice[U8], limits: SmtpLimits) -> Result[Option[ParsedReply],SmtpError]` — Attempts to parse one complete SMTP reply from the front of `buf`.
+- `pub fun ParseReplyBlock(raw: String) -> Result[SmtpReply,SmtpError]` — Parses a complete single reply block from `raw`; rejects trailing or incomplete bytes.
+- `pub fun ParseCapabilities(reply: SmtpReply) -> SmtpCapabilities` — Parses EHLO reply lines into boolean/NUMERIC capabilities.
+- `pub fun EncodeAuthPlain(username: String, password: String) -> String` — RFC 4616 PLAIN initial response Base64 token for `\0username\0password`.
+- `pub fun EncodeAuthLoginText(text: String) -> String` — Encodes an AUTH LOGIN username/password challenge response as Base64.
+- `pub fun SmtpReply.LastLine(self) -> String` — Returns the final text line of this reply (or `""` when empty).
+- `pub fun SmtpProtocol.New(opts: SmtpConfig, envelope: Envelope, message: List[U8]) -> Result[SmtpProtocol,SmtpError]` — Creates a transaction state machine after validating options, envelope, and size limit.
+- `pub fun SmtpProtocol.Feed(var self, data: Slice[U8]) -> List[SmtpAction]` — Feeds raw server bytes into the machine and returns all resulting actions.
+- `pub fun SmtpProtocol.OnTlsEstablished(var self) -> List[SmtpAction]` — Called by the IO driver after the TLS 1.3 handshake completes; emits post-upgrade `EHLO`.
+- `pub fun SmtpProtocol.Accepted(self) -> Bool` — Returns `true` once the server accepted the DATA transaction.
+- `pub fun SmtpProtocol.IsDone(self) -> Bool` — Returns `true` when the SMTP session reached graceful completion (QUIT done).
+- `pub fun SmtpProtocol.IsFailed(self) -> Bool` — Returns `true` when the machine entered a terminal failure state.
+- `pub fun SmtpProtocol.Error(self) -> Option[SmtpError]` — Returns the terminal error if the machine failed.
+- `pub fun SmtpProtocol.TlsEstablished(self) -> Bool` — Returns `true` after STARTTLS upgraded or when implicit TLS was configured.
+- `pub fun SmtpProtocol.Capabilities(self) -> SmtpCapabilities` — Returns the parsed EHLO capabilities for the current connection.
+- `pub fun SmtpProtocol.StageName(self) -> String` — Returns a stable string name for the current protocol stage (diagnostics/tests).
+- `pub fun EncodeRfc2047Header(text: String) -> String` — Encodes a header value for RFC 2047 UTF-8 transport; ASCII values are returned unchanged,
+- `pub fun DecodeRfc2047Header(text: String) -> Result[String,SmtpError]` — Decodes RFC 2047 `=?UTF-8?B?...?=` encoded-words back to UTF-8 text (used for round-trip tests).
+- `pub enum Transport { Plain(net.TcpStream) Tls(tls.TlsStream) }` — Active SMTP wire transport: plaintext TCP or verified TLS 1.3 over TCP.
+- `pub fun Transport.IsTls(self) -> Bool` — Returns `true` when this transport is protected by TLS 1.3.
+- `pub fun Transport.UpgradeTls(var self, opts: SmtpConfig) -> Result[Unit,SmtpError]` — Performs a verified TLS 1.3 client handshake over a plaintext transport and
+- `pub fun Transport.ReadInto(var self, buf: List[U8], max: I64) -> Result[I64,SmtpError]` — Reads up to `max` bytes into `buf`, appending them. Returns `0` on clean EOF.
+- `pub fun Transport.WriteBytes(var self, data: List[U8]) -> Result[Unit,SmtpError]` — Writes all bytes of `data` (looping over partial plaintext writes; TLS fragments internally).
+- `pub fun Transport.Close(var self)` — Closes the underlying stream (idempotent).
+- `pub fun ConnectTransport(opts: SmtpConfig) -> Result[Transport,SmtpError]` — Resolves `opts.host`, connects TCP with bounded timeout, and performs a verified
+- `pub const MAX_MESSAGE_BYTES: I64` — Hard ceiling for a single RFC 5322 message: 25 MiB.
+- `pub const MAX_RECIPIENTS: I64` — Default maximum envelope recipients accepted per transaction.
+- `pub const DEFAULT_MAX_LINE_BYTES: I64` — Default maximum bytes on one SMTP reply line.
+- `pub const MAX_LINE_BYTES_LIMIT: I64` — Hard ceiling for one configurable SMTP reply line: 1 MiB.
+- `pub const DEFAULT_MAX_REPLY_LINES: I64` — Default maximum number of lines in one multi-line SMTP reply.
+- `pub const MAX_REPLY_LINES_LIMIT: I64` — Hard ceiling for configurable reply continuation lines.
+- `pub enum TlsMode { Plain ImplicitTls StartTls }` — Transport security mode: plaintext, implicit SMTPS (465), or explicit STARTTLS (587).
+- `pub enum AuthMethod { None Plain(String, String) Login(String, String) }` — SMTP AUTH mechanism selection. Credentials live inside the selected variant.
+- `pub struct SmtpLimits { pub maxMessageBytes: I64 pub maxRecipients: I64 pub maxLineBytes: I64 pub maxReplyLines: I64 }` — Pre-allocation and parsing limits with validated boundaries.
+- `pub fun SmtpLimits.Default() -> SmtpLimits` — Creates default limits (25 MiB message, 100 recipients, 64 KiB line, 64 reply lines).
+- `pub fun SmtpLimits.Validate(self) -> Result[Unit,SmtpError]` — Validates each limit against its supported range and hard ceilings.
+- `pub struct SmtpConfig { pub host: String pub port: I64 pub tlsMode: TlsMode pub serverName: String pub rootCaPem: String pub authMethod: AuthMethod pub ehloDomain: String pub connectTimeoutMs: I64 pub readTimeoutMs: I64 pub writeTimeoutMs: I64 pub limits: SmtpLimits pub allowPlaintextAuth: Bool }` — Connection, authentication, and limit configuration. `SmtpConfig.Default()` targets STARTTLS on port 587.
+- `pub type SmtpOptions = SmtpConfig` — Backwards-compatible alias for `SmtpConfig`.
+- `pub type Address = String` — Alias documenting bare visible-ASCII mailbox strings (`local@domain`).
+- `pub struct Header { pub name: String pub value: String }` — Ordered custom header. Names must be RFC 5322 tokens; values reject all control characters.
+- `pub struct Attachment { pub filename: String pub contentType: String pub data: List[U8] }` — Binary attachment encoded as MIME base64 with 76-character CRLF-wrapped lines.
+- `pub struct Email { pub from: String pub to: List[String] pub cc: List[String] pub bcc: List[String] pub replyTo: String pub subject: String pub text: String pub html: String pub attachments: List[Attachment] pub headers: List[Header] pub date: String }` — Complete outgoing mail message. Addresses are bare ASCII `local@domain` paths.
+- `pub type MailMessage = Email` — Backwards-compatible alias for `Email`.
+- `pub struct Envelope { pub from: String pub recipients: List[String] }` — Envelope sender and recipient paths used for `MAIL FROM` / `RCPT TO`.
+- `pub struct MimeOptions { pub boundarySeed: String pub maxMessageBytes: I64 }` — Options for the pure RFC 5322 MIME builder.
+- `pub fun HasCrlfNul(s: String) -> Bool` — Returns `true` when `s` contains NUL, CR, or LF (the SMTP/header injection bytes).
+- `pub fun HasControlByte(s: String) -> Bool` — Returns `true` when `s` contains any ASCII control byte (`< 0x20` or `0x7F`).
+- `pub fun ValidateHeaderValue(field: String, value: String) -> Result[Unit,SmtpError]` — Validates a header value (Subject, Reply-To, Date, custom header values).
+- `pub fun ValidateHeaderName(name: String) -> Result[Unit,SmtpError]` — Validates an RFC 5322 field-name token (visible ASCII excluding whitespace and colon).
+- `pub fun ValidateAddress(address: String) -> Result[Unit,SmtpError]` — Validates one bare envelope/header address (`local@domain`, visible ASCII only).
+- `pub fun ValidateEnvelopeWithLimit(envelope: Envelope, maxRecipients: I64) -> Result[Unit,SmtpError]` — Validates an envelope sender and recipient list using `maxRecipients`.
+- `pub fun ValidateEnvelope(envelope: Envelope) -> Result[Unit,SmtpError]` — Validates an envelope with the default 100 recipient limit.
+- `pub fun ValidateAttachmentFilename(filename: String) -> Result[Unit,SmtpError]` — Validates an attachment filename (control bytes rejected, non-empty, bounded).
+- `pub fun ValidateContentType(contentType: String) -> Result[Unit,SmtpError]` — Validates an attachment MIME content type.
+- `pub fun AuthUsername(method: AuthMethod) -> String` — Returns the configured auth username, or `""` for `AuthMethod.None`.
+- `pub fun AuthPassword(method: AuthMethod) -> String` — Returns the configured auth password, or `""` for `AuthMethod.None`.
+- `pub fun AuthHasCredentials(method: AuthMethod) -> Bool` — Returns `true` when `method` carries credentials.
+- `pub fun SmtpConfig.Default() -> SmtpConfig` — Creates secure defaults: STARTTLS on port 587, mandatory certificate verification, 25 MiB limit.
+- `pub fun SmtpConfig.Validate(self) -> Result[Unit,SmtpError]` — Validates every field, including all `SmtpLimits` boundaries.
+- `pub fun MimeOptions.Default() -> MimeOptions` — Creates deterministic default MIME builder options with the 25 MiB message limit.
+- `pub fun MimeOptions.Validate(self) -> Result[Unit,SmtpError]` — Validates `maxMessageBytes` boundaries and the boundary seed.
+
