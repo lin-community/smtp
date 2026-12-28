@@ -561,3 +561,50 @@ fun TestMimeRfc2047Utf8SubjectEncodeDecodeRoundTrip(t: ^testing.Test) {
 	t.Assert(folded.Contains("?=\r\n =?UTF-8?B?"))
 	t.Equal(t.AssertOk(DecodeRfc2047Header(folded)), longSubject)
 }
+
+@Test
+fun TestDotStuffAndNormalizeSimdBoundaries(t: ^testing.Test) {
+	// Exercise 0, 1, 15, 16, 17, and 33-byte lines crossing SIMD lane boundaries.
+	let empty: List[U8] = []
+	t.Equal(DotStuff(empty).Len(), 0)
+
+	let cases: List[String] = [
+		".",
+		"a",
+		"0123456789abcde",
+		"0123456789abcdef",
+		"0123456789abcdefg",
+		".123456789abcde\n.next",
+		"0123456789abcdef\r\n.dot-at-18\r.bare-cr",
+		"0123456789abcde\r\n0123456789abcdef\n.final",
+	]
+	var ci: I64 = 0
+	for ci < cases.Len() {
+		let src = List[U8].WithCapacity(cases[ci].Len())
+		src.AppendSlice(cases[ci].Bytes())
+		let enc = EncodeData(src)
+		let dec = t.AssertOk(DecodeData(enc))
+		let decStr = MimeTestString(dec)
+		AssertOnlyCrlf(t, decStr)
+		ci += 1
+	}
+
+	// Verify NUL rejection across SIMD chunk boundaries (positions 0, 15, 16, 17).
+	let nulOffsets: List[I64] = [0, 15, 16, 17]
+	var oi: I64 = 0
+	for oi < nulOffsets.Len() {
+		let pos = nulOffsets[oi]
+		let buf = List[U8].WithCapacity(pos + 4)
+		var k: I64 = 0
+		for k < pos {
+			buf.Push(b'x')
+			k += 1
+		}
+		buf.Push(0u8)
+		buf.Push(b'y')
+		var msg = BaseMessage()
+		msg.text = MimeTestString(buf)
+		_ = t.AssertErr(BuildMime(msg))
+		oi += 1
+	}
+}

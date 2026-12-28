@@ -4,6 +4,8 @@
 //! and other control bytes before any byte is emitted. Message size is bounded
 //! by `MimeOptions.maxMessageBytes` (hard ceiling 25 MiB).
 
+import core.bits
+import core.simd
 import std.encoding
 import std.hash
 import std.strings
@@ -103,27 +105,72 @@ pub fun EnvelopeFromMessage(msg: Email) -> Envelope ! SmtpError {
 	.Ok(Envelope{ from: msg.from; recipients: recipients })
 }
 
+/// Finds the index of the next `\r`, `\n`, or `\0` byte at or after `start`, or `b.Len()`.
+@NoGC
+fun FindNextCrLfNulPtr(p: *U8, n: I64, start: I64, vCr: simd.U8x16, vLf: simd.U8x16, vNul: simd.U8x16) -> I64 {
+	var i = start
+	// SAFETY: callers pin `b` of length `n` and pass `0 <= start <= n`; SIMD loads check `n - i >= 16`.
+	unsafe {
+		for n - i >= 16 {
+			let v = simd.U8x16.Load(p + i)
+			let mask = v.EqMask(vCr) | v.EqMask(vLf) | v.EqMask(vNul)
+			if mask != 0u32 {
+				return i + bits.TrailingZeros32(mask) as I64
+			}
+			i += 16
+		}
+		for i < n {
+			let c = *(p + i)
+			if c == b'\r' || c == b'\n' || c == 0u8 {
+				return i
+			}
+			i += 1
+		}
+	}
+	n
+}
+
 /// Normalizes body line endings to CRLF and rejects embedded NUL bytes.
 fun NormalizeBody(field: String, s: String) -> List[U8] ! SmtpError {
 	let b = s.Bytes()
-	let out = List[U8].WithCapacity(b.Len() + 16)
+	let n = b.Len()
+	let out = List[U8].WithCapacity(n + 16)
+	let vCr = simd.U8x16.Splat(b'\r')
+	let vLf = simd.U8x16.Splat(b'\n')
+	let vNul = simd.U8x16.Splat(0u8)
 	var i: I64 = 0
-	for i < b.Len() {
-		let c = b[i]
-		if c == 0u8 {
-			return .Err(SmtpError.New(.InvalidConfig, field + " contains NUL byte"))
-		}
-		if c == b'\r' || c == b'\n' {
-			if c == b'\r' && i + 1 < b.Len() && b[i + 1] == b'\n' {
-				i += 1
+	var segStart: I64 = 0
+	var foundNul = false
+	fixed (b) {
+		let p = unsafe { b.AsPtr() }
+		for i < n {
+			let hit = FindNextCrLfNulPtr(p, n, i, vCr, vLf, vNul)
+			if hit >= n {
+				break
+			}
+			let c = b[hit]
+			if c == 0u8 {
+				foundNul = true
+				break
+			}
+			if hit > segStart {
+				out.AppendSlice(b[segStart..hit])
 			}
 			out.Push(b'\r')
 			out.Push(b'\n')
-			i += 1
-		} else {
-			out.Push(c)
-			i += 1
+			if c == b'\r' && hit + 1 < n && b[hit + 1] == b'\n' {
+				i = hit + 2
+			} else {
+				i = hit + 1
+			}
+			segStart = i
 		}
+	}
+	if foundNul {
+		return .Err(SmtpError.New(.InvalidConfig, field + " contains NUL byte"))
+	}
+	if n > segStart {
+		out.AppendSlice(b[segStart..n])
 	}
 	.Ok(out)
 }
@@ -316,6 +363,31 @@ pub fun GenerateBoundary(seed: String, counter: I64) -> String {
 	out.Build()
 }
 
+/// Finds the index of the next `\r` or `\n` byte at or after `start`, or `n`.
+@NoGC
+fun FindNextCrLfPtr(p: *U8, n: I64, start: I64, vCr: simd.U8x16, vLf: simd.U8x16) -> I64 {
+	var i = start
+	// SAFETY: callers pin `b` of length `n` and pass `0 <= start <= n`; SIMD loads check `n - i >= 16`.
+	unsafe {
+		for n - i >= 16 {
+			let v = simd.U8x16.Load(p + i)
+			let mask = v.EqMask(vCr) | v.EqMask(vLf)
+			if mask != 0u32 {
+				return i + bits.TrailingZeros32(mask) as I64
+			}
+			i += 16
+		}
+		for i < n {
+			let c = *(p + i)
+			if c == b'\r' || c == b'\n' {
+				return i
+			}
+			i += 1
+		}
+	}
+	n
+}
+
 /// RFC 5321 dot-stuffing: normalizes line endings to CRLF, doubles leading dots,
 /// and ensures the result ends with CRLF (empty input returns an empty list).
 pub fun DotStuff(data: List[U8]) -> List[U8] {
@@ -324,29 +396,39 @@ pub fun DotStuff(data: List[U8]) -> List[U8] {
 		return out
 	}
 	let b = data.AsSlice()
+	let n = b.Len()
+	let vCr = simd.U8x16.Splat(b'\r')
+	let vLf = simd.U8x16.Splat(b'\n')
 	var i: I64 = 0
 	var segStart: I64 = 0
-	for i < b.Len() {
-		let c = b[i]
-		if c == b'\r' || c == b'\n' {
-			if segStart < i && b[segStart] == b'.' {
+	fixed (b) {
+		let p = unsafe { b.AsPtr() }
+		for i < n {
+			let hit = FindNextCrLfPtr(p, n, i, vCr, vLf)
+			if hit >= n {
+				break
+			}
+			if segStart < hit && b[segStart] == b'.' {
 				out.Push(b'.')
 			}
-			out.AppendSlice(b[segStart..i])
+			if hit > segStart {
+				out.AppendSlice(b[segStart..hit])
+			}
 			out.Push(b'\r')
 			out.Push(b'\n')
-			if c == b'\r' && i + 1 < b.Len() && b[i + 1] == b'\n' {
-				i += 1
+			if b[hit] == b'\r' && hit + 1 < n && b[hit + 1] == b'\n' {
+				i = hit + 2
+			} else {
+				i = hit + 1
 			}
-			segStart = i + 1
+			segStart = i
 		}
-		i += 1
 	}
-	if segStart < b.Len() {
+	if segStart < n {
 		if b[segStart] == b'.' {
 			out.Push(b'.')
 		}
-		out.AppendSlice(b[segStart..b.Len()])
+		out.AppendSlice(b[segStart..n])
 		out.Push(b'\r')
 		out.Push(b'\n')
 	} else if out.Len() == 0 || out[out.Len() - 1] != b'\n' {
