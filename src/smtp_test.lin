@@ -183,7 +183,7 @@ fun TestGoldenStartTlsTranscriptAndNoPlaintextDowngrade(t: ^testing.Test) {
 @Test
 fun TestImplicitTlsSkipsStartTlsAndAuthNotSentBeforeTls(t: ^testing.Test) {
 	// Implicit SMTPS: even if server advertises STARTTLS, client never issues it.
-	var opts = TestOptions(.ImplicitTls)
+	let opts = TestOptions(.ImplicitTls)
 	var proto = t.AssertOk(SmtpProtocol.New(opts, TestOneEnvelope(), [b'x']))
 	_ = FeedText(var proto, "220 mock ESMTP\r\n")
 	let a1 = FeedText(var proto, "250-mock\r\n250-STARTTLS\r\n250 AUTH PLAIN LOGIN\r\n")

@@ -33,7 +33,9 @@ struct MockCapture {
 fun CommandsContain(cmds: List[String], needle: String) -> Bool {
 	var i: I64 = 0
 	for i < cmds.Len() {
-		if cmds[i] == needle { return true }
+		if cmds[i] == needle {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -108,11 +110,15 @@ fun MockReadLine(var t: Transport, buf: List[U8]) -> ?String {
 		}
 		match t.ReadInto(buf, 4096) {
 			.Ok(n) => {
-				if n == 0 { return .None }
+				if n == 0 {
+					return .None
+				}
 			}
 			.Err(_) => return .None
 		}
-		if buf.Len() > 1_048_576 { return .None }
+		if buf.Len() > 1_048_576 {
+			return .None
+		}
 	}
 	.None
 }
@@ -189,7 +195,7 @@ fun MockHandleConnection(tcp: net.TcpStream, cfg: MockConfig) -> MockCapture {
 		return MockEmptyCapture(true)
 	}
 
-	var running = true
+	let running = true
 	for running {
 		let lineOpt = MockReadLine(var t, buf)
 		var line = ""
@@ -343,7 +349,11 @@ fun MockHandleConnection(tcp: net.TcpStream, cfg: MockConfig) -> MockCapture {
 			if cfg.rejectRecipient.Len() > 0 && upper.Contains(cfg.rejectRecipient.ToAsciiUpper()) {
 				reject = true
 			}
-			let reply = if reject { "550 5.1.1 Mailbox unavailable\r\n" } else { "250 2.1.5 Ok\r\n" }
+			let reply = if reject {
+				"550 5.1.1 Mailbox unavailable\r\n"
+			} else {
+				"250 2.1.5 Ok\r\n"
+			}
 			if !MockWrite(var t, reply) {
 				failed = true
 				break
@@ -395,7 +405,7 @@ fun MockHandleConnection(tcp: net.TcpStream, cfg: MockConfig) -> MockCapture {
 
 fun MockServeOne(listener: net.TcpListener, cfg: MockConfig) -> MockCapture {
 	let tcpOpt = MockAccept(listener)
-	var tcp = match tcpOpt {
+	let tcp = match tcpOpt {
 		.Some(c) => c
 		.None => return MockEmptyCapture(true)
 	}
@@ -414,7 +424,7 @@ fun MockServeMany(listener: net.TcpListener, cfg: MockConfig, count: I64) -> I64
 	var i: I64 = 0
 	for i < count {
 		let tcpOpt = MockAccept(listener)
-		var tcp = match tcpOpt {
+		let tcp = match tcpOpt {
 			.Some(c) => c
 			.None => break
 		}

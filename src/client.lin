@@ -13,7 +13,12 @@ pub struct SmtpClient {
 }
 
 /// Applies actions emitted by `SmtpProtocol` to the transport, handling STARTTLS upgrades.
-fun ApplyActions(var proto: SmtpProtocol, var transport: Transport, opts: SmtpConfig, initial: List[SmtpAction]) -> Unit ! SmtpError {
+fun ApplyActions(
+	var proto: SmtpProtocol,
+	var transport: Transport,
+	opts: SmtpConfig,
+	initial: List[SmtpAction],
+) -> Unit ! SmtpError {
 	let queue: List[SmtpAction] = []
 	queue.AppendAll(initial)
 	var idx: I64 = 0
@@ -49,7 +54,9 @@ fun ApplyActions(var proto: SmtpProtocol, var transport: Transport, opts: SmtpCo
 fun DriveSession(var proto: SmtpProtocol, var transport: Transport, opts: SmtpConfig) -> Unit ! SmtpError {
 	let readBuf: List[U8] = []
 	for true {
-		if proto.IsDone() { return .Ok(.()) }
+		if proto.IsDone() {
+			return .Ok(.())
+		}
 		if proto.IsFailed() {
 			match proto.Error() {
 				.Some(e) => return .Err(e)
@@ -61,23 +68,31 @@ fun DriveSession(var proto: SmtpProtocol, var transport: Transport, opts: SmtpCo
 			.Ok(got) => got
 			.Err(e) => {
 				// After the server accepted DATA, a QUIT read failure must not fail the send.
-				if proto.Accepted() { return .Ok(.()) }
+				if proto.Accepted() {
+					return .Ok(.())
+				}
 				return .Err(e)
 			}
 		}
 		if n == 0 {
-			if proto.Accepted() { return .Ok(.()) }
+			if proto.Accepted() {
+				return .Ok(.())
+			}
 			return .Err(SmtpError.New(.Protocol, "unexpected EOF from SMTP server"))
 		}
 		let actions = proto.Feed(readBuf.AsSlice())
 		match ApplyActions(var proto, var transport, opts, actions) {
 			.Ok(_) => {}
 			.Err(e) => {
-				if proto.Accepted() { return .Ok(.()) }
+				if proto.Accepted() {
+					return .Ok(.())
+				}
 				return .Err(e)
 			}
 		}
-		if proto.IsDone() { return .Ok(.()) }
+		if proto.IsDone() {
+			return .Ok(.())
+		}
 		if proto.IsFailed() {
 			match proto.Error() {
 				.Some(e) => return .Err(e)

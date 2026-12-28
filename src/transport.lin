@@ -46,7 +46,11 @@ def Transport {
 		match *self {
 			.Plain(s) => {
 				var tcp = s
-				let verifyName = if opts.serverName.Len() > 0 { opts.serverName } else { opts.host }
+				let verifyName = if opts.serverName.Len() > 0 {
+					opts.serverName
+				} else {
+					opts.host
+				}
 				var cfg = tls.TlsClientConfig.Default()
 				cfg.serverName = verifyName
 				cfg.insecureSkipVerify = false
@@ -82,8 +86,12 @@ def Transport {
 
 	/// Reads up to `max` bytes into `buf`, appending them. Returns `0` on clean EOF.
 	pub fun ReadInto(var self, buf: List[U8], max: I64) -> I64 ! SmtpError {
-		if max < 0 { return .Err(SmtpError.New(.InvalidConfig, "negative read limit")) }
-		if max == 0 { return .Ok(0) }
+		if max < 0 {
+			return .Err(SmtpError.New(.InvalidConfig, "negative read limit"))
+		}
+		if max == 0 {
+			return .Ok(0)
+		}
 		match *self {
 			.Plain(s) => {
 				var tcp = s
@@ -113,7 +121,9 @@ def Transport {
 
 	/// Writes all bytes of `data` (looping over partial plaintext writes; TLS fragments internally).
 	pub fun WriteBytes(var self, data: List[U8]) -> Unit ! SmtpError {
-		if data.Len() == 0 { return .Ok(.()) }
+		if data.Len() == 0 {
+			return .Ok(.())
+		}
 		match *self {
 			.Plain(s) => {
 				var tcp = s
@@ -178,7 +188,7 @@ pub fun ConnectTransport(opts: SmtpConfig) -> Transport ! SmtpError {
 	if ips.Len() == 0 {
 		return .Err(SmtpError.New(.Io, "no addresses resolved for host '" + opts.host + "'"))
 	}
-	let connectOpts = net.ConnectOptions{
+	let connectOpts = net.ConnectConfig{
 		timeout: time.Duration.FromMillis(opts.connectTimeoutMs)
 		noDelay: true
 		keepAlive: false
@@ -192,7 +202,7 @@ pub fun ConnectTransport(opts: SmtpConfig) -> Transport ! SmtpError {
 				tcp.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
 				tcp.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
 				_ = tcp.SetNoDelay(true)
-				var transport = Transport.Plain(tcp)
+				let transport = Transport.Plain(tcp)
 				if opts.tlsMode == .ImplicitTls {
 					match transport.UpgradeTls(opts) {
 						.Ok(_) => return .Ok(transport)

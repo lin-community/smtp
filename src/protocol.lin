@@ -6,7 +6,6 @@
 //! deterministic MIME boundary generation.
 
 import std.encoding
-import std.hash
 import std.strings
 
 /// One complete parsed SMTP reply: numeric status code and text lines (prefix stripped).
@@ -87,7 +86,9 @@ fun EmptyCapabilities() -> SmtpCapabilities {
 }
 
 fun DigitValue(b: U8) -> I64 {
-	if b < b'0' || b > b'9' { return -1 }
+	if b < b'0' || b > b'9' {
+		return -1
+	}
 	(b - b'0') as I64
 }
 
@@ -99,7 +100,9 @@ fun DigitValue(b: U8) -> I64 {
 /// and `Err` for malformed or oversized replies.
 pub fun TryParseReply(buf: Slice[U8], limits: SmtpLimits) -> ?ParsedReply ! SmtpError {
 	try limits.Validate()
-	if buf.Len() == 0 { return .Ok(.None) }
+	if buf.Len() == 0 {
+		return .Ok(.None)
+	}
 	let maxLine = limits.maxLineBytes
 	let maxLines = limits.maxReplyLines
 	var pos: I64 = 0
@@ -149,7 +152,11 @@ pub fun TryParseReply(buf: Slice[U8], limits: SmtpLimits) -> ?ParsedReply ! Smtp
 		if lines.Len() >= maxLines {
 			return .Err(SmtpError.New(.LimitExceeded, "SMTP reply exceeds maxReplyLines (" + maxLines.ToString() + ")"))
 		}
-		let text = if lineLen > 4 { String.FromBytes(buf[pos + 4..lineEnd]) } else { "" }
+		let text = if lineLen > 4 {
+			String.FromBytes(buf[pos + 4..lineEnd])
+		} else {
+			""
+		}
 		lines.Push(text)
 		let end = nl + 1
 		if sep == b' ' {
@@ -178,7 +185,9 @@ pub fun ParseReplyBlock(raw: String) -> SmtpReply ! SmtpError {
 
 fun HasCapabilityToken(rest: String, token: String) -> Bool {
 	for part in rest.Split(" ") {
-		if part.Trim().ToAsciiUpper() == token { return true }
+		if part.Trim().ToAsciiUpper() == token {
+			return true
+		}
 	}
 	false
 }
@@ -255,7 +264,9 @@ fun ReplyDesc(reply: SmtpReply) -> String {
 def SmtpReply {
 	/// Returns the final text line of this reply (or `""` when empty).
 	pub fun LastLine(self) -> String {
-		if self.lines.Len() == 0 { return "" }
+		if self.lines.Len() == 0 {
+			return ""
+		}
 		self.lines[self.lines.Len() - 1]
 	}
 }
@@ -266,7 +277,8 @@ def SmtpProtocol {
 		try opts.Validate()
 		try ValidateEnvelopeWithLimit(envelope, opts.limits.maxRecipients)
 		if message.Len() > opts.limits.maxMessageBytes {
-			return .Err(SmtpError.New(.LimitExceeded, "message size " + message.Len().ToString() + " exceeds maxMessageBytes " + opts.limits.maxMessageBytes.ToString()))
+			return .Err(SmtpError.New(.LimitExceeded, "message size " + message.Len().ToString() + " exceeds maxMessageBytes " +
+				opts.limits.maxMessageBytes.ToString()))
 		}
 		let replyBuf: List[U8] = []
 		.Ok(SmtpProtocol{
@@ -296,7 +308,9 @@ def SmtpProtocol {
 	}
 
 	fun SetFailed(var self, err: SmtpError, actions: List[SmtpAction]) {
-		if self.stage == .Failed { return }
+		if self.stage == .Failed {
+			return
+		}
 		self.stage = .Failed
 		self.error = .Some(err)
 		actions.Push(SmtpAction.Failed(err))
@@ -367,7 +381,13 @@ def SmtpProtocol {
 				self.caps = ParseCapabilities(reply)
 				if self.opts.tlsMode == .StartTls && !self.tlsUpgraded {
 					if !self.caps.startTls {
-						self.SetFailed(SmtpError.New(.TlsRequired, "server did not advertise STARTTLS; refusing plaintext downgrade"), actions)
+						self.SetFailed(
+							SmtpError.New(
+								.TlsRequired,
+								"server did not advertise STARTTLS; refusing plaintext downgrade",
+							),
+							actions,
+						)
 						return
 					}
 					actions.Push(SmtpAction.SendLine("STARTTLS\r\n"))
@@ -378,7 +398,13 @@ def SmtpProtocol {
 			}
 			.AwaitStartTls => {
 				if reply.code != 220 {
-					self.SetFailed(SmtpError.New(.TlsRequired, "server rejected STARTTLS (" + reply.code.ToString() + "); refusing plaintext downgrade"), actions)
+					self.SetFailed(
+						SmtpError.New(
+							.TlsRequired,
+							"server rejected STARTTLS (" + reply.code.ToString() + "); refusing plaintext downgrade",
+						),
+						actions,
+					)
 					return
 				}
 				// RFC 3207: discard any buffered plaintext bytes before the TLS handshake.
@@ -404,7 +430,10 @@ def SmtpProtocol {
 				} else if reply.code == 235 {
 					self.BeginMailFrom(actions)
 				} else {
-					self.SetFailed(SmtpError.New(.AuthFailed, "AUTH LOGIN user challenge failed: " + ReplyDesc(reply)), actions)
+					self.SetFailed(
+						SmtpError.New(.AuthFailed, "AUTH LOGIN user challenge failed: " + ReplyDesc(reply)),
+						actions,
+					)
 				}
 			}
 			.AwaitAuthLoginPass => {
@@ -412,7 +441,10 @@ def SmtpProtocol {
 					actions.Push(SmtpAction.SendLine(EncodeAuthLoginText(AuthPassword(self.opts.authMethod)) + "\r\n"))
 					self.stage = .AwaitAuthLoginFinal
 				} else {
-					self.SetFailed(SmtpError.New(.AuthFailed, "AUTH LOGIN password challenge failed: " + ReplyDesc(reply)), actions)
+					self.SetFailed(
+						SmtpError.New(.AuthFailed, "AUTH LOGIN password challenge failed: " + ReplyDesc(reply)),
+						actions,
+					)
 				}
 			}
 			.AwaitAuthLoginFinal => {
@@ -434,7 +466,10 @@ def SmtpProtocol {
 			.AwaitRcptTo => {
 				if reply.code != 250 && reply.code != 251 {
 					let rcpt = self.envelope.recipients[self.rcptIndex]
-					self.SetFailed(SmtpError.New(.Rejected, "RCPT TO <" + rcpt + "> rejected: " + ReplyDesc(reply)), actions)
+					self.SetFailed(
+						SmtpError.New(.Rejected, "RCPT TO <" + rcpt + "> rejected: " + ReplyDesc(reply)),
+						actions,
+					)
 					return
 				}
 				self.rcptIndex += 1

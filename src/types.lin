@@ -58,16 +58,25 @@ def SmtpLimits {
 	/// Validates each limit against its supported range and hard ceilings.
 	pub fun Validate(self) -> Unit ! SmtpError {
 		if self.maxMessageBytes < 1 || self.maxMessageBytes > MAX_MESSAGE_BYTES {
-			return .Err(SmtpError.New(.InvalidConfig, "limit maxMessageBytes: must be between 1 and " + MAX_MESSAGE_BYTES.ToString()))
+			return .Err(SmtpError.New(
+				.InvalidConfig,
+				"limit maxMessageBytes: must be between 1 and " + MAX_MESSAGE_BYTES.ToString(),
+			))
 		}
 		if self.maxRecipients < 1 || self.maxRecipients > MAX_RECIPIENTS {
 			return .Err(SmtpError.New(.InvalidConfig, "limit maxRecipients: must be between 1 and " + MAX_RECIPIENTS.ToString()))
 		}
 		if self.maxLineBytes < 4 || self.maxLineBytes > MAX_LINE_BYTES_LIMIT {
-			return .Err(SmtpError.New(.InvalidConfig, "limit maxLineBytes: must be between 4 and " + MAX_LINE_BYTES_LIMIT.ToString()))
+			return .Err(SmtpError.New(
+				.InvalidConfig,
+				"limit maxLineBytes: must be between 4 and " + MAX_LINE_BYTES_LIMIT.ToString(),
+			))
 		}
 		if self.maxReplyLines < 1 || self.maxReplyLines > MAX_REPLY_LINES_LIMIT {
-			return .Err(SmtpError.New(.InvalidConfig, "limit maxReplyLines: must be between 1 and " + MAX_REPLY_LINES_LIMIT.ToString()))
+			return .Err(SmtpError.New(
+				.InvalidConfig,
+				"limit maxReplyLines: must be between 1 and " + MAX_REPLY_LINES_LIMIT.ToString(),
+			))
 		}
 		.Ok(.())
 	}
@@ -144,7 +153,9 @@ pub fun HasCrlfNul(s: String) -> Bool {
 	var i: I64 = 0
 	for i < b.Len() {
 		let c = b[i]
-		if c == 0u8 || c == b'\r' || c == b'\n' { return true }
+		if c == 0u8 || c == b'\r' || c == b'\n' {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -156,7 +167,9 @@ pub fun HasControlByte(s: String) -> Bool {
 	var i: I64 = 0
 	for i < b.Len() {
 		let c = b[i]
-		if c < 0x20u8 || c == 0x7Fu8 { return true }
+		if c < 0x20u8 || c == 0x7Fu8 {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -210,7 +223,8 @@ pub fun ValidateAddress(address: String) -> Unit ! SmtpError {
 		if !IsAsciiVisible(c) {
 			return .Err(SmtpError.New(.InvalidAddress, "address contains non-visible-ASCII byte"))
 		}
-		if c == b',' || c == b';' || c == b':' || c == b'\\' || c == b'"' || c == b'(' || c == b')' || c == b'[' || c == b']' {
+		if c == b',' || c == b';' || c == b':' || c == b'\\' || c == b'"' || c == b'(' ||
+				c == b')' || c == b'[' || c == b']' {
 			return .Err(SmtpError.New(.InvalidAddress, "address contains disallowed character"))
 		}
 		if c == b'@' {
@@ -234,7 +248,10 @@ pub fun ValidateEnvelopeWithLimit(envelope: Envelope, maxRecipients: I64) -> Uni
 		return .Err(SmtpError.New(.InvalidConfig, "envelope requires at least one recipient"))
 	}
 	if envelope.recipients.Len() > maxRecipients {
-		return .Err(SmtpError.New(.LimitExceeded, "too many recipients (" + envelope.recipients.Len().ToString() + " > " + maxRecipients.ToString() + ")"))
+		return .Err(SmtpError.New(
+			.LimitExceeded,
+			"too many recipients (" + envelope.recipients.Len().ToString() + " > " + maxRecipients.ToString() + ")",
+		))
 	}
 	var i: I64 = 0
 	for i < envelope.recipients.Len() {
@@ -359,7 +376,10 @@ fun ValidateOptions(opts: SmtpConfig) -> Unit ! SmtpError {
 	}
 	try ValidateAuthMethod(opts.authMethod)
 	if AuthHasCredentials(opts.authMethod) && opts.tlsMode == .Plain && !opts.allowPlaintextAuth {
-		return .Err(SmtpError.New(.TlsRequired, "refusing to send credentials over plaintext; use StartTls, ImplicitTls, or explicitly allowPlaintextAuth"))
+		return .Err(SmtpError.New(
+			.TlsRequired,
+			"refusing to send credentials over plaintext; use StartTls, ImplicitTls, or explicitly allowPlaintextAuth",
+		))
 	}
 	.Ok(.())
 }
@@ -398,7 +418,10 @@ def MimeOptions {
 	/// Validates `maxMessageBytes` boundaries and the boundary seed.
 	pub fun Validate(self) -> Unit ! SmtpError {
 		if self.maxMessageBytes < 1 || self.maxMessageBytes > MAX_MESSAGE_BYTES {
-			return .Err(SmtpError.New(.InvalidConfig, "mime option maxMessageBytes: must be between 1 and " + MAX_MESSAGE_BYTES.ToString()))
+			return .Err(SmtpError.New(
+				.InvalidConfig,
+				"mime option maxMessageBytes: must be between 1 and " + MAX_MESSAGE_BYTES.ToString(),
+			))
 		}
 		if HasCrlfNul(self.boundarySeed) {
 			return .Err(SmtpError.New(.InvalidConfig, "mime option boundarySeed: must not contain CR/LF/NUL"))

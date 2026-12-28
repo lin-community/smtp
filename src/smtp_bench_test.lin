@@ -67,7 +67,7 @@ fun BenchBuildMimeWithAttachment64KB(b: ^testing.Bench) {
 	let tick = box 0
 	let sink = box 0
 	b.SetBytes(65_536)
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = *tick % msgs.Len()
 		*tick = *tick + 1
 		match BuildMimeWithOptions(msgs[idx], opts[idx]) {
@@ -78,7 +78,7 @@ fun BenchBuildMimeWithAttachment64KB(b: ^testing.Bench) {
 				*sink = *sink - 1
 			}
 		}
-	})
+	}
 	b.Keep(*sink)
 }
 
@@ -115,7 +115,7 @@ fun BenchBuildMimeText(b: ^testing.Bench) {
 	let opts = BenchMimeOpts()
 	let tick = box 0
 	let sink = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = *tick % msgs.Len()
 		*tick = *tick + 1
 		match BuildMimeWithOptions(msgs[idx], opts[idx]) {
@@ -126,7 +126,7 @@ fun BenchBuildMimeText(b: ^testing.Bench) {
 				*sink = *sink - 1
 			}
 		}
-	})
+	}
 	b.Keep(*sink)
 }
 
@@ -157,7 +157,7 @@ fun BenchParseMultiLineReply(b: ^testing.Bench) {
 	let samples = BenchReplySamples()
 	let tick = box 0
 	let sink = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = *tick % samples.Len()
 		*tick = *tick + 1
 		match TryParseReply(samples[idx].AsSlice(), SmtpLimits.Default()) {
@@ -175,7 +175,7 @@ fun BenchParseMultiLineReply(b: ^testing.Bench) {
 				*sink = *sink - 1
 			}
 		}
-	})
+	}
 	b.Keep(*sink)
 }
 
@@ -209,12 +209,12 @@ fun BenchDotStuff64KB(b: ^testing.Bench) {
 	let tick = box 0
 	let sink = box 0
 	b.SetBytes(samples[0].Len())
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = *tick % samples.Len()
 		*tick = *tick + 1
 		let encoded = EncodeData(samples[idx])
 		*sink = *sink + encoded.Len()
-	})
+	}
 	b.Keep(*sink)
 }
 
@@ -245,7 +245,15 @@ fun BenchProtoMessages() -> List[List[U8]] {
 }
 
 fun BenchProtoReplies() -> List[List[U8]] {
-	let texts: List[String] = ["220 mock ESMTP\r\n", "250-mock\r\n250-SIZE 26214400\r\n250 8BITMIME\r\n", "250 2.1.0 Ok\r\n", "250 2.1.5 Ok\r\n", "354 Go\r\n", "250 2.0.0 Queued\r\n", "221 Bye\r\n"]
+	let texts: List[String] = [
+		"220 mock ESMTP\r\n",
+		"250-mock\r\n250-SIZE 26214400\r\n250 8BITMIME\r\n",
+		"250 2.1.0 Ok\r\n",
+		"250 2.1.5 Ok\r\n",
+		"354 Go\r\n",
+		"250 2.0.0 Queued\r\n",
+		"221 Bye\r\n",
+	]
 	let replies: List[List[U8]] = []
 	var i: I64 = 0
 	for i < texts.Len() {
@@ -266,7 +274,7 @@ fun BenchProtocolTranscriptStateMachine(b: ^testing.Bench) {
 	let envelope = Envelope{ from: "alice@example.com"; recipients: rcpts }
 	let tick = box 0
 	let sink = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = *tick % msgs.Len()
 		*tick = *tick + 1
 		match SmtpProtocol.New(opts, envelope, msgs[idx]) {
@@ -303,6 +311,6 @@ fun BenchProtocolTranscriptStateMachine(b: ^testing.Bench) {
 				*sink = *sink - 1
 			}
 		}
-	})
+	}
 	b.Keep(*sink)
 }

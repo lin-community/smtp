@@ -231,14 +231,14 @@ fun TestMimeAttachmentBase64CrlfBoundaryRoundtrip(t: ^testing.Test) {
 
 @Test
 fun TestMimeEmptyAttachmentAndEscapedFilename(t: ^testing.Test) {
-	var msg = BaseMessage()
+	let msg = BaseMessage()
 	let emptyData: List[U8] = []
-	let att = Attachment{ filename: "a\"b\\c.txt"; contentType: "text/plain"; data: emptyData }
+	let att = Attachment{ filename: #"a"b\c.txt"#; contentType: "text/plain"; data: emptyData }
 	msg.attachments.Push(att)
 	let out = t.AssertOk(BuildMime(msg))
 	let s = MimeTestString(out)
 	AssertOnlyCrlf(t, s)
-	t.Assert(s.Contains("filename=\"a\\\"b\\\\c.txt\""))
+	t.Assert(s.Contains(#"filename="a\"b\\c.txt""#))
 	let mixedBoundary = ExtractBoundaryAfter(t, s, "Content-Type: multipart/mixed; ")
 	t.Assert(s.Contains("--" + mixedBoundary + "--\r\n"))
 	t.Assert(s.EndsWith("\r\n"))
@@ -300,7 +300,10 @@ fun TestMimeBoundaryCollisionAvoidance(t: ^testing.Test) {
 @Test
 fun TestHeaderInjectionMatrix(t: ^testing.Test) {
 	// Subject injection bytes.
-	let subjects: List[String] = ["Hello\r\nBcc: evil@example.com", "Hello\nBcc: evil@example.com", "Hello\rBcc: evil@example.com", "Hello\0World"]
+	let subjects: List[String] = [
+		"Hello\r\nBcc: evil@example.com", "Hello\nBcc: evil@example.com",
+		"Hello\rBcc: evil@example.com", "Hello\0World",
+	]
 	var si: I64 = 0
 	for si < subjects.Len() {
 		var msg = BaseMessage()
@@ -345,7 +348,12 @@ fun TestHeaderInjectionMatrix(t: ^testing.Test) {
 		t.Equal(t.AssertErr(BuildMime(msg)).kind, .HeaderInjection)
 	}
 	// Envelope address injection matrix.
-	let badAddrs: List[String] = ["alice@example.com\r\nRCPT TO:<evil@example.com>", "alice@example.com\nX", "alice@example.com\rX", "alice@example.com\0X"]
+	let badAddrs: List[String] = [
+		"alice@example.com\r\nRCPT TO:<evil@example.com>",
+		"alice@example.com\nX",
+		"alice@example.com\rX",
+		"alice@example.com\0X",
+	]
 	var ai: I64 = 0
 	for ai < badAddrs.Len() {
 		let bad = badAddrs[ai]
@@ -429,7 +437,7 @@ fun TestMimeMessageSizeLimitBoundaries(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.kind, .InvalidConfig)
 	}
 	// Base64 expansion pushes a raw-small attachment over the configured limit.
-	var bigAttMsg = BaseMessage()
+	let bigAttMsg = BaseMessage()
 	let attData = List[U8].WithCapacity(900)
 	var i: I64 = 0
 	for i < 900 {
@@ -447,7 +455,7 @@ fun TestMimeMessageSizeLimitBoundaries(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.kind, .LimitExceeded)
 	}
 	// Per-attachment early limit check.
-	var hugeAttMsg = BaseMessage()
+	let hugeAttMsg = BaseMessage()
 	let hugeData = List[U8].WithCapacity(2048)
 	i = 0
 	for i < 2048 {

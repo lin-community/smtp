@@ -6,24 +6,36 @@ fun IsAsciiOnly(s: String) -> Bool {
 	let b = s.Bytes()
 	var i: I64 = 0
 	for i < b.Len() {
-		if b[i] >= 0x80u8 { return false }
+		if b[i] >= 0x80u8 {
+			return false
+		}
 		i += 1
 	}
 	true
 }
 
 fun Utf8CharLen(b: U8) -> I64 {
-	if b < 0x80u8 { return 1 }
-	if b >= 0xC0u8 && b <= 0xDFu8 { return 2 }
-	if b >= 0xE0u8 && b <= 0xEFu8 { return 3 }
-	if b >= 0xF0u8 && b <= 0xF7u8 { return 4 }
+	if b < 0x80u8 {
+		return 1
+	}
+	if b >= 0xC0u8 && b <= 0xDFu8 {
+		return 2
+	}
+	if b >= 0xE0u8 && b <= 0xEFu8 {
+		return 3
+	}
+	if b >= 0xF0u8 && b <= 0xF7u8 {
+		return 4
+	}
 	1
 }
 
 /// Encodes a header value for RFC 2047 UTF-8 transport; ASCII values are returned unchanged,
 /// non-ASCII values become one or more `=?UTF-8?B?...?=` encoded-words folded with CRLF+space.
 pub fun EncodeRfc2047Header(text: String) -> String {
-	if text.Len() == 0 || IsAsciiOnly(text) { return text }
+	if text.Len() == 0 || IsAsciiOnly(text) {
+		return text
+	}
 	let bytes = text.Bytes()
 	let sb = StringBuilder.New()
 	var pos: I64 = 0
@@ -36,8 +48,12 @@ pub fun EncodeRfc2047Header(text: String) -> String {
 		var end = pos
 		for end < bytes.Len() {
 			let clen = Utf8CharLen(bytes[end])
-			if end + clen > bytes.Len() { break }
-			if end > pos && end + clen - pos > 45 { break }
+			if end + clen > bytes.Len() {
+				break
+			}
+			if end > pos && end + clen - pos > 45 {
+				break
+			}
 			end += clen
 		}
 		if end == pos {
@@ -91,7 +107,9 @@ pub fun DecodeRfc2047Header(text: String) -> String ! SmtpError {
 							i = endPos + 2
 							// RFC 2047: linear whitespace between adjacent encoded-words is ignored.
 							var look = i
-							for look < bytes.Len() && (bytes[look] == b' ' || bytes[look] == b'\t' || bytes[look] == b'\r' || bytes[look] == b'\n') {
+							for look < bytes.Len() &&
+									(bytes[look] == b' ' || bytes[look] == b'\t' ||
+									bytes[look] == b'\r' || bytes[look] == b'\n') {
 								look += 1
 							}
 							if look + 1 < bytes.Len() && bytes[look] == b'=' && bytes[look + 1] == b'?' {
