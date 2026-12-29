@@ -1,10 +1,13 @@
 # smtp
 
+[English](README.md) | 简体中文
+
 纯 Lin 实现的 SMTP 客户端：内置确定性 Sans-IO 协议核心、基于 [`lin-community/tls`](https://github.com/lin-community/tls) 的明文 / 隐式 SMTPS / 显式 STARTTLS 传输、`PLAIN` / `LOGIN` 认证，以及支持文本、HTML 与二进制附件的 RFC 5322 MIME 构建器。
 
-- 包名：`lin-community/smtp` `0.1.0`
-- 依赖：`lin-community/tls >=0.2.0`（仅官方 registry 依赖）
-- 纯 Lin：零 FFI、零 `unsafe`、零 C 库；网络模块以 `@file:When(BuildTarget.HAS_NET)` 隔离，协议 / MIME / 类型层完全目标无关。
+- 包名：`lin-community/smtp` `0.1.2`
+- Lin 版本：`>=0.22.0`
+- 依赖：`lin-community/tls >=0.5.0`（仅官方 registry 依赖）
+- 纯 Lin：零 FFI、零 C 库；网络模块以 `@file:When(BuildTarget.HAS_NET)` 隔离，协议 / MIME / 类型层完全目标无关。`0.1.2` 已在 `DotStuff` 与 `NormalizeBody` 中引入 SIMD `U8x16` CR/LF/NUL 扫描优化。
 
 ## 特性
 
@@ -15,7 +18,7 @@
   - RFC 5321 点填充编码器与严格解码器，以及确定性 RFC 2046 MIME 边界生成。
 - **三模式传输层**（`src/transport.lin`）：`Transport.Plain` / `Transport.Tls`。
   - 支持明文 TCP、隐式 SMTPS（465 端口）与显式 STARTTLS（587 端口）。
-  - 基于 `tls 0.2.0` 的 TLS 1.3，**强制校验证书链与主机名**（`serverName` 或 `host`，系统根证书或 `rootCaPem`）；不提供跳过校验选项。
+  - 基于 `tls >=0.5.0` 的 TLS 1.3，**强制校验证书链与主机名**（`serverName` 或 `host`，系统根证书或 `rootCaPem`）；不提供跳过校验选项。
   - STARTTLS 拒绝降级：未宣告 `STARTTLS` 能力或回复非 `220` 均返回 `TlsRequired`；握手前清空缓冲明文并绝不按 SMTP 解析；TLS 握手失败绝不回退明文。
 - **认证**：`AUTH PLAIN`（RFC 4616 初始响应与 334 挑战）与 `AUTH LOGIN`（用户名/密码挑战）；通过 `AuthMethod.Plain` 或 `AuthMethod.Login` 显式选择。除非显式设置 `allowPlaintextAuth = true`，否则拒绝在明文模式下发送凭据。
 - **RFC 5322 MIME 构建器**（`src/mime.lin`）：
@@ -33,7 +36,7 @@
 
 ```toml
 [dependencies]
-"lin-community/smtp" = ">=0.1.0"
+"lin-community/smtp" = ">=0.1.2"
 ```
 
 ```bash
@@ -195,7 +198,7 @@ MIME 构建模块同时导出 `GenerateBoundary(seed, counter) -> String`、`Dot
 4. **凭据处理**：仅在配置了用户名/密码时生成 Base64 认证令牌；明文模式下默认以 `.TlsRequired` 拒绝凭据，除非调用方显式设置 `allowPlaintextAuth = true`。
 5. **消息硬上限**：`MAX_MESSAGE_BYTES = 25 MiB` 同时是 `SmtpLimits.maxMessageBytes` 与 `MimeOptions.maxMessageBytes` 的默认值与硬上限；MIME 构建与 `SmtpProtocol.New` 都会拒绝超限消息（含 Base64 膨胀），返回 `.LimitExceeded`。
 6. **有界解析**：多行回复受 `SmtpLimits.maxLineBytes`/`maxReplyLines` 限制；状态码/分隔符非法或续行状态码不一致返回 `.Protocol`；超限行/回复返回 `.LimitExceeded`。
-7. **错误信息脱敏**：`.TlsError`、`.AuthFailed`、`.Rejected`、`.Rejected` 仅携带简短服务器上下文，不回显凭据。
+7. **错误信息脱敏**：`.TlsError`、`.AuthFailed`、`.Rejected` 仅携带简短服务器上下文，不回显凭据。
 
 ## 测试
 
@@ -208,7 +211,7 @@ MIME 构建模块同时导出 `GenerateBoundary(seed, counter) -> String`、`Dot
 - 高迭代压测：10,000 次点填充往返 + 1,000 次完整协议事务、64 KiB MIME 附件构建/解码往返、并发协议/MIME 与 TLS 发送竞争测试。
 - `src/smtp_bench_test.lin` 中的基准均消费返回值并 `b.Keep`。
 
-使用隔离的官方 Lin 0.20.2 工具链运行全部门禁：
+使用 Lin `>=0.22.0` 运行全部门禁：
 
 ```bash
 lin fetch .
@@ -221,7 +224,7 @@ lin bench . --samples 5 --time 200ms
 
 ## 性能基线
 
-在 `aarch64-macos` 上使用隔离官方 **Lin 0.20.2** 工具链本地实测（所有校验、注入拦截、大小上限与结构化错误始终生效；结果累加到 kept sink；包源码 0 `unsafe`）：
+在 `aarch64-macos` 上的历史基线实测（所有校验、注入拦截、大小上限与结构化错误始终生效；结果累加到 kept sink；当前包要求 Lin `>=0.22.0` 且 `0.1.2` 已在 `DotStuff`/`NormalizeBody` 引入 SIMD `U8x16` 扫描）：
 
 ```bash
 lin bench . --samples 5 --time 200ms
@@ -237,7 +240,7 @@ lin bench . --samples 5 --time 200ms
 
 与软参考基线的诚实对照：
 - 蓝图对 `BenchBuildMimeWithAttachment64KB` 的参考目标为 `< 200 us`。实测约 `1.1 ms`，瓶颈是 64 KiB 数据必须调用 `std.encoding.Base64Encode`（该工具链单独实测约 `442 us`），再加上 76 列 CRLF 折行与 MIME 组装/拷贝。在不引入 `unsafe` 或未经验证的私有 Base64 内核的前提下无法再大幅降低；遵循反作弊铁律，我们保留全部校验与清晰实现、坚持 0 `unsafe`，如实记录实测值而不添加针对固定输入的捷径。
-- `BenchDotStuff64KB` 受 Lin 0.20.2 字节切片逐字节扫描限制；实现采用分块 `AppendSlice`（而非逐字节 `Push`），并保持完整的 CRLF 规范化/点填充语义。
+- `BenchDotStuff64KB` 的历史基准反映 `0.1.2` 引入 SIMD `U8x16` CR/LF/NUL 扫描优化前的字节切片扫描表现；实现采用分块 `AppendSlice` 并保持完整的 CRLF 规范化/点填充语义。
 
 ## 已知限制
 
@@ -245,6 +248,6 @@ lin bench . --samples 5 --time 200ms
 - 正文使用 `Content-Transfer-Encoding: 8bit`（UTF-8）；未实现 `quoted-printable` 与字符集转换。附件仅使用 Base64。
 - 每个连接仅执行一次 SMTP 事务；未实现 `RSET`、流水线、`CHUNKING`/`BDAT`、`DSN` 与连接池/复用。`SmtpClient.Send` 每次调用都会建立新会话。
 - 认证仅支持 `PLAIN` 与 `LOGIN`；未实现 `CRAM-MD5`、`XOAUTH2` 与客户端证书认证。
-- `tls 0.2.0` 在 Unix 自动加载 PEM 系统根证书；Windows 或私有 CA 请传 `opts.rootCaPem`。TLS 握手读写超时在 `Handshake` 期间应用到下层 TCP 流；无代理与会话恢复支持。
+- `tls >=0.5.0` 在 Unix 自动加载 PEM 系统根证书；Windows 或私有 CA 请传 `opts.rootCaPem`。TLS 握手读写超时在 `Handshake` 期间应用到下层 TCP 流；无代理与会话恢复支持。
 - 不发送 `sendmail` 风格信封参数（`SIZE=`、`BODY=8BITMIME`）；25 MiB 上限在客户端强制执行。
 - SMTP 回复解析为健壮性接受仅 LF 行尾（客户端始终发送 CRLF）；多行回复续行必须与首行状态码一致。

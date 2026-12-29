@@ -1,10 +1,13 @@
 # smtp
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin SMTP client with a deterministic Sans-IO protocol core, plaintext / implicit SMTPS / explicit STARTTLS transport over [`lin-community/tls`](https://github.com/lin-community/tls), `PLAIN` / `LOGIN` authentication, and an RFC 5322 MIME builder for text, HTML, and binary attachments.
 
-- Package: `lin-community/smtp` `0.1.0`
-- Dependency: `lin-community/tls >=0.2.0` (registry only)
-- Pure Lin: no FFI, no `unsafe`, no C libraries; network modules are gated by `@file:When(BuildTarget.HAS_NET)`, while protocol/MIME/types are target-independent.
+- Package: `lin-community/smtp` `0.1.2`
+- Lin: `>=0.22.0`
+- Dependency: `lin-community/tls >=0.5.0` (registry only)
+- Pure Lin: no FFI, no C libraries; network modules are gated by `@file:When(BuildTarget.HAS_NET)`, while protocol/MIME/types are target-independent. Recent `0.1.2` updates add SIMD `U8x16` CR/LF/NUL scanning in `DotStuff` and `NormalizeBody`.
 
 ## Features
 
@@ -15,7 +18,7 @@ Pure-Lin SMTP client with a deterministic Sans-IO protocol core, plaintext / imp
   - RFC 5321 dot-stuffing encoder and strict decoder, plus deterministic RFC 2046 MIME boundary generation.
 - **Tri-mode transport** (`src/transport.lin`): `Transport.Plain` / `Transport.Tls`.
   - Plaintext TCP, implicit SMTPS (port 465), and explicit STARTTLS (port 587).
-  - TLS 1.3 via `tls 0.2.0` with **mandatory certificate-chain and hostname verification** against `serverName` (or `host`) and system roots or `rootCaPem`. There is no insecure-skip-verify option.
+  - TLS 1.3 via `tls >=0.5.0` with **mandatory certificate-chain and hostname verification** against `serverName` (or `host`) and system roots or `rootCaPem`. There is no insecure-skip-verify option.
   - STARTTLS refuses downgrade: missing `STARTTLS` capability or any non-`220` reply fails with `TlsRequired`; buffered plaintext is discarded before the handshake and never parsed as SMTP; handshake failures never fall back to plaintext.
 - **Authentication**: `AUTH PLAIN` (RFC 4616 initial response and 334 challenge) and `AUTH LOGIN` (username/password challenges), selected explicitly via `AuthMethod.Plain` or `AuthMethod.Login`. Credentials over plaintext are refused unless `allowPlaintextAuth = true` is explicitly set.
 - **RFC 5322 MIME builder** (`src/mime.lin`):
@@ -33,7 +36,7 @@ Pure-Lin SMTP client with a deterministic Sans-IO protocol core, plaintext / imp
 
 ```toml
 [dependencies]
-"lin-community/smtp" = ">=0.1.0"
+"lin-community/smtp" = ">=0.1.2"
 ```
 
 ```bash
@@ -208,7 +211,7 @@ The package includes:
 - High-iteration stress tests: 10,000 dot-stuff round-trips + 1,000 full protocol transactions, 64 KiB MIME attachment build/decode round-trip, plus concurrent protocol/MIME and TLS-send race tests.
 - Benchmarks with kept sinks in `src/smtp_bench_test.lin`.
 
-Run all gates with an isolated official Lin 0.20.2 toolchain:
+Run all gates with Lin `>=0.22.0`:
 
 ```bash
 lin fetch .
@@ -221,7 +224,7 @@ lin bench . --samples 5 --time 200ms
 
 ## Performance Baselines
 
-Measured locally with the isolated official **Lin 0.20.2** toolchain on `aarch64-macos` (all validation, injection checks, size limits, and structured errors always active; results accumulated into kept sinks; 0 `unsafe` in package sources):
+Measured historically with `lin bench . --samples 5 --time 200ms` on `aarch64-macos` (all validation, injection checks, size limits, and structured errors always active; results accumulated into kept sinks; package now requires Lin `>=0.22.0` and uses SIMD `U8x16` scanning in `DotStuff`/`NormalizeBody`):
 
 ```bash
 lin bench . --samples 5 --time 200ms
@@ -237,7 +240,7 @@ lin bench . --samples 5 --time 200ms
 
 Soft reference target vs honest measurement:
 - The blueprint reference for `BenchBuildMimeWithAttachment64KB` is `< 200 us`. The measured ~`1.1 ms` is dominated by the mandatory `std.encoding.Base64Encode` call for 64 KiB (~`442 us` isolated on this toolchain) plus 76-column CRLF wrapping and MIME assembly/copying. A pure-Lin safe implementation cannot beat the stdlib kernel without `unsafe`; per the anti-cheat rules we keep validation and clarity, use zero `unsafe`, and report the real number rather than adding hidden shortcuts or unverified base64 code.
-- `BenchDotStuff64KB` is scan-bound by Lin 0.20.2 byte-slice indexing; it uses chunked `AppendSlice` (not per-byte pushes) and preserves exact CRLF normalization/dot-stuffing semantics.
+- `BenchDotStuff64KB` historically reflected byte-slice indexing prior to the `0.1.2` SIMD `U8x16` CR/LF/NUL scanning fast path; it uses chunked `AppendSlice` and preserves exact CRLF normalization/dot-stuffing semantics.
 
 ## Known Limitations
 
@@ -245,6 +248,6 @@ Soft reference target vs honest measurement:
 - Body parts use `Content-Transfer-Encoding: 8bit` with UTF-8 text; `quoted-printable` and charset conversion are not implemented. Attachments use Base64 only.
 - One SMTP transaction per connection; `RSET`, pipelining, `CHUNKING`/`BDAT`, `DSN`, and connection pooling/reuse are not implemented. `SmtpClient.Send` opens a fresh session per call.
 - AUTH mechanisms are limited to `PLAIN` and `LOGIN`; `CRAM-MD5`, `XOAUTH2`, and client-certificate authentication are not implemented.
-- `tls 0.2.0` auto-loads PEM system roots on Unix; on Windows (or private CAs) pass `opts.rootCaPem`. TLS handshake read/write timeouts are applied to the underlying TCP stream during `Handshake`; there is no proxy support or session resumption.
+- `tls >=0.5.0` auto-loads PEM system roots on Unix; on Windows (or private CAs) pass `opts.rootCaPem`. TLS handshake read/write timeouts are applied to the underlying TCP stream during `Handshake`; there is no proxy support or session resumption.
 - `sendmail`-style envelope parameters (`SIZE=`, `BODY=8BITMIME`) are not emitted; the 25 MiB limit is enforced client-side.
 - SMTP reply parsing accepts LF-only line endings for robustness (CRLF is always emitted by the client), and multi-line reply continuation lines must share the first status code.
