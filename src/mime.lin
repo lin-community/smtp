@@ -142,6 +142,7 @@ fun NormalizeBody(field: String, s: String) -> List[U8] ! SmtpError {
 	var segStart: I64 = 0
 	var foundNul = false
 	fixed (b) {
+		// SAFETY: `b` is pinned by `fixed (b)` and remains live and unaliased for the duration of this block.
 		let p = unsafe { b.AsPtr() }
 		for i < n {
 			let hit = FindNextCrLfNulPtr(p, n, i, vCr, vLf, vNul)
@@ -402,6 +403,7 @@ pub fun DotStuff(data: List[U8]) -> List[U8] {
 	var i: I64 = 0
 	var segStart: I64 = 0
 	fixed (b) {
+		// SAFETY: `b` is pinned by `fixed (b)` and remains live and unaliased for the duration of this block.
 		let p = unsafe { b.AsPtr() }
 		for i < n {
 			let hit = FindNextCrLfPtr(p, n, i, vCr, vLf)
