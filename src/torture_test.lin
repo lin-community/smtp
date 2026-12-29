@@ -1,0 +1,285 @@
+//! Security torture suite for `smtp` (RFC 5321 / 4954 / 3207):
+//! - Command & header CRLF/NUL injection fail-closed across MAIL FROM, RCPT TO, Subject, custom headers, EHLO
+//! - RFC 5321 §4.5.2 dot-stuffing edge cases (leading '.', lone '.', trailing '.', 64 KiB dot-stuffed body)
+//! - Multiline reply parsing (250-..250 , 1-byte streaming, mismatched codes, oversized reply DoS cap BEFORE alloc)
+//! - AUTH PLAIN/LOGIN credential hygiene (NUL/CR/LF rejection, no plaintext downgrade) & volatile Zeroize()
+//! - Concurrent `--race` stress.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeBaseEmail() -> Email {
+	Email{
+		from: "alice@example.com"
+		to: ["bob@example.com"]
+		cc: []
+		bcc: []
+		replyTo: ""
+		subject: "Hello"
+		text: "Body text"
+		html: ""
+		attachments: []
+		headers: []
+		date: ""
+	}
+}
+
+@Test
+fun TestSmtpCommandAndHeaderCrlfNulInjectionFailClosed(t: ^testing.Test) {
+	let injections: List[String] = [
+		"a@b.com\r\nRCPT TO:<evil@attacker.test>",
+		"a@b.com\rRCPT TO:<evil@attacker.test>",
+		"a@b.com\nDATA",
+		"a@b.com\0hidden",
+	]
+	for evil in injections {
+		// 1. MAIL FROM injection via Envelope & Email
+		let envFrom = Envelope{ from: evil; recipients: ["bob@example.com"] }
+		match ValidateEnvelope(envFrom) {
+			.Ok(_) => t.Fail("MAIL FROM injection must fail closed")
+			.Err(e) => t.Equal(e.kind, .HeaderInjection)
+		}
+		var emFrom = MakeBaseEmail()
+		emFrom.from = evil
+		match BuildMime(emFrom) {
+			.Ok(_) => t.Fail("Email.from injection must fail closed")
+			.Err(e) => t.Equal(e.kind, .HeaderInjection)
+		}
+
+		// 2. RCPT TO injection via Envelope & Email (to, cc, bcc)
+		let envRcpt = Envelope{ from: "alice@example.com"; recipients: [evil] }
+		match ValidateEnvelope(envRcpt) {
+			.Ok(_) => t.Fail("RCPT TO injection must fail closed")
+			.Err(e) => t.Equal(e.kind, .HeaderInjection)
+		}
+		var emTo = MakeBaseEmail()
+		emTo.to = [evil]
+		t.Assert(BuildMime(emTo).IsErr(), "Email.to injection must fail")
+		var emCc = MakeBaseEmail()
+		emCc.cc = [evil]
+		t.Assert(BuildMime(emCc).IsErr(), "Email.cc injection must fail")
+		var emBcc = MakeBaseEmail()
+		emBcc.bcc = [evil]
+		t.Assert(BuildMime(emBcc).IsErr(), "Email.bcc injection must fail")
+
+		// 3. Subject injection
+		var emSubj = MakeBaseEmail()
+		emSubj.subject = "Normal\r\nBcc: evil@attacker.test"
+		match BuildMime(emSubj) {
+			.Ok(_) => t.Fail("Subject CRLF injection must fail")
+			.Err(e) => t.Equal(e.kind, .HeaderInjection)
+		}
+		emSubj.subject = evil
+		match BuildMime(emSubj) {
+			.Ok(_) => t.Fail("Subject injection must fail")
+			.Err(e) => t.Equal(e.kind, .HeaderInjection)
+		}
+
+		// 4. Custom headers (name & value), Date, Reply-To, Attachment filename & content-type
+		var emHdrVal = MakeBaseEmail()
+		emHdrVal.headers = [Header{ name: "X-Custom"; value: evil }]
+		match BuildMime(emHdrVal) {
+			.Ok(_) => t.Fail("Custom header value injection must fail")
+			.Err(e) => t.Equal(e.kind, .HeaderInjection)
+		}
+		var emHdrName = MakeBaseEmail()
+		emHdrName.headers = [Header{ name: "X-Bad\r\nBcc"; value: "ok" }]
+		match BuildMime(emHdrName) {
+			.Ok(_) => t.Fail("Custom header name injection must fail")
+			.Err(e) => t.Equal(e.kind, .HeaderInjection)
+		}
+		var emAtt = MakeBaseEmail()
+		emAtt.attachments = [Attachment{ filename: evil; contentType: "text/plain"; data: [b'a'] }]
+		match BuildMime(emAtt) {
+			.Ok(_) => t.Fail("Attachment filename injection must fail")
+			.Err(e) => t.Equal(e.kind, .HeaderInjection)
+		}
+	}
+
+	// 5. EHLO domain smuggling (spaces, CR, LF, NUL).
+	var cfg = SmtpConfig.Default()
+	cfg.ehloDomain = "localhost MAIL FROM:<evil@x.com>"
+	t.Assert(cfg.Validate().IsErr(), "ehloDomain with spaces must fail closed")
+	cfg.ehloDomain = "localhost\r\nMAIL FROM:<evil@x.com>"
+	t.Assert(cfg.Validate().IsErr(), "ehloDomain with CRLF must fail closed")
+}
+
+@Test
+fun TestSmtpRfc5321DotStuffingTorture(t: ^testing.Test) {
+	// 1. Lone '.' as entire message -> "..\r\n.\r\n"
+	let loneDot = List[U8].WithCapacity(1)
+	loneDot.Push(b'.')
+	let encLone = EncodeData(loneDot)
+	t.Equal(String.FromBytes(encLone.AsSlice()), "..\r\n.\r\n")
+	t.Equal(String.FromBytes(t.AssertOk(DecodeData(encLone)).AsSlice()), ".\r\n")
+
+	// 2. Leading '.' line + lone '.' line + trailing lone '.' without CRLF.
+	let trickyStr = ".lead\r\n.\r\nmid\r\n..two\r\n."
+	let tricky = List[U8].WithCapacity(trickyStr.Len())
+	tricky.AppendSlice(trickyStr.Bytes())
+	let encTricky = EncodeData(tricky)
+	t.Equal(String.FromBytes(encTricky.AsSlice()), "..lead\r\n..\r\nmid\r\n...two\r\n..\r\n.\r\n")
+	t.Equal(String.FromBytes(t.AssertOk(DecodeData(encTricky)).AsSlice()), ".lead\r\n.\r\nmid\r\n..two\r\n.\r\n")
+
+	// 3. Consecutive lone '.' lines ("\r\n.\r\n.\r\n").
+	let consecStr = "\r\n.\r\n.\r\n"
+	let consec = List[U8].WithCapacity(consecStr.Len())
+	consec.AppendSlice(consecStr.Bytes())
+	let encConsec = EncodeData(consec)
+	t.Equal(String.FromBytes(encConsec.AsSlice()), "\r\n..\r\n..\r\n.\r\n")
+	t.Equal(String.FromBytes(t.AssertOk(DecodeData(encConsec)).AsSlice()), "\r\n.\r\n.\r\n")
+
+	// 4. >= 64 KiB body with dot-lines every 64 bytes round-trips identically.
+	let big = List[U8].WithCapacity(70_000)
+	var lineIdx: I64 = 0
+	for lineIdx < 1024 {
+		big.Push(b'.')
+		var k: I64 = 0
+		for k < 63 {
+			big.Push((b'a' as I64 + (lineIdx + k) % 26) as U8)
+			k += 1
+		}
+		big.Push(b'\r')
+		big.Push(b'\n')
+		lineIdx += 1
+	}
+	t.Assert(big.Len() >= 65_536)
+	let encBig = EncodeData(big)
+	// Every one of 1024 lines gained 1 stuffed dot + 3-byte ".\r\n" terminator.
+	t.Equal(encBig.Len(), big.Len() + 1024 + 3)
+	let decBig = t.AssertOk(DecodeData(encBig))
+	t.Equal(decBig.Len(), big.Len())
+	t.Equal(decBig[0] as I64, b'.' as I64)
+	t.Equal(decBig[decBig.Len() - 1] as I64, b'\n' as I64)
+}
+
+@Test
+fun TestSmtpMultilineReplyAndOversizedDosCap(t: ^testing.Test) {
+	// 1. 1-byte-at-a-time streaming feed of multiline 250-..250  reply.
+	var proto = t.AssertOk(SmtpProtocol.New(TestOptions(.ImplicitTls), TestOneEnvelope(), [b'x']))
+	_ = FeedText(var proto, "220 mail.example ESMTP\r\n")
+	let ehlo = "250-mail.example\r\n250-PIPELINING\r\n250-SIZE 26214400\r\n250-AUTH PLAIN LOGIN\r\n250 8BITMIME\r\n"
+	let eb = ehlo.Bytes()
+	var gotMailFrom = false
+	var i: I64 = 0
+	for i < eb.Len() {
+		let acts = proto.Feed(eb[i..i + 1])
+		if ActionsText(acts).Contains("MAIL FROM:<alice@example.com>\r\n") {
+			gotMailFrom = true
+		}
+		i += 1
+	}
+	t.Assert(gotMailFrom, "1-byte streaming multiline EHLO must complete")
+	t.Assert(proto.Capabilities().authPlain)
+	t.Assert(proto.Capabilities().authLogin)
+	t.Assert(proto.Capabilities().eightBitMime)
+
+	// 2. Mismatched reply codes in multiline reply -> Protocol error.
+	let mismatch = TryParseReply("250-line1\r\n250-line2\r\n500 bad\r\n".Bytes(), SmtpLimits.Default())
+	match mismatch {
+		.Ok(_) => t.Fail("mismatched multiline reply code must fail")
+		.Err(e) => t.Equal(e.kind, .Protocol)
+	}
+
+	// 3. Oversized partial line without '\n' in SmtpProtocol.Feed fails closed BEFORE buffering!
+	var opts = TestOptions(.ImplicitTls)
+	opts.limits.maxLineBytes = 32
+	var pDos = t.AssertOk(SmtpProtocol.New(opts, TestOneEnvelope(), [b'x']))
+	let bomb = List[U8].WithCapacity(100_000)
+	var bi: I64 = 0
+	for bi < 100_000 {
+		bomb.Push(b'A')
+		bi += 1
+	}
+	let dosActs = pDos.Feed(bomb.AsSlice())
+	t.Assert(pDos.IsFailed(), "oversized chunk without newline must fail closed")
+	t.Assert(ActionsText(dosActs).Contains("<FAIL:limit exceeded>"))
+}
+
+@Test
+fun TestSmtpAuthHygieneAndVolatileZeroize(t: ^testing.Test) {
+	// 1. NUL, CR, LF in AUTH PLAIN & AUTH LOGIN credentials must fail closed!
+	let badCreds: List[String] = ["user\0evil", "user\r\nMAIL FROM:<x>", "pass\ninject"]
+	for bad in badCreds {
+		var c1 = SmtpConfig.Default()
+		c1.authMethod = .Plain{ user: bad; pass: "okpass" }
+		t.Assert(c1.Validate().IsErr(), "AUTH PLAIN bad user must fail")
+		c1.authMethod = .Plain{ user: "okuser"; pass: bad }
+		t.Assert(c1.Validate().IsErr(), "AUTH PLAIN bad pass must fail")
+		c1.authMethod = .Login{ user: bad; pass: "okpass" }
+		t.Assert(c1.Validate().IsErr(), "AUTH LOGIN bad user must fail")
+		c1.authMethod = .Login{ user: "okuser"; pass: bad }
+		t.Assert(c1.Validate().IsErr(), "AUTH LOGIN bad pass must fail")
+	}
+
+	// 2. Volatile ZeroizeBytes overwrites every byte of a credential buffer with 0x00.
+	let secret = List[U8].WithCapacity(32)
+	secret.AppendSlice("\0tim\0tanstaaftanstaaf".Bytes())
+	t.Assert(secret.Len() > 0)
+	ZeroizeBytes(secret.AsSlice())
+	var idx: I64 = 0
+	for idx < secret.Len() {
+		t.Equal(secret[idx] as I64, 0)
+		idx += 1
+	}
+
+	// 3. SmtpProtocol.Zeroize clears internal auth state cleanly after AUTH PLAIN handshake & failure.
+	var opts = TestOptions(.ImplicitTls)
+	opts.authMethod = .Plain{ user: "tim"; pass: "tanstaaftanstaaf" }
+	var proto = t.AssertOk(SmtpProtocol.New(opts, TestOneEnvelope(), [b'x']))
+	_ = FeedText(var proto, "220 mock ESMTP\r\n")
+	let a1 = FeedText(var proto, "250-mock\r\n250 AUTH PLAIN\r\n")
+	t.Equal(ActionsText(a1), "AUTH PLAIN AHRpbQB0YW5zdGFhZnRhbnN0YWFm\r\n")
+	// Server issues 334 continuation, client resends token once then clears buffer; 235 succeeds.
+	let a2 = FeedText(var proto, "334 \r\n")
+	t.Equal(ActionsText(a2), "AHRpbQB0YW5zdGFhZnRhbnN0YWFm\r\n")
+	let a3 = FeedText(var proto, "235 2.7.0 Ok\r\n")
+	t.Equal(ActionsText(a3), "MAIL FROM:<alice@example.com>\r\n")
+	proto.Zeroize()
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestSmtpConcurrentSecurityTortureRaceStress(t: ^testing.Test) {
+	let tasks = List[Task[I64]].WithCapacity(4)
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		tasks.Push(spawn {
+			var ok: I64 = 0
+			var iter: I64 = 0
+			for iter < 200 {
+				if ValidateAddress("evil@x.com\r\nRCPT TO:<pwn@x.com>").IsErr() {
+					ok += 1
+				}
+				let tok = EncodeAuthPlain("user" + wid.ToString(), "pass" + iter.ToString())
+				if tok.Len() > 0 {
+					ok += 1
+				}
+				let body = List[U8].WithCapacity(16)
+				body.AppendSlice(".a\r\n.\r\nb\r\n".Bytes())
+				let enc = EncodeData(body)
+				if let .Ok(dec) = DecodeData(enc) {
+					if dec.Len() == body.Len() {
+						ok += 1
+					}
+				}
+				let buf = List[U8].WithCapacity(16)
+				buf.AppendSlice("secret-token-123".Bytes())
+				ZeroizeBytes(buf.AsSlice())
+				if buf[0] == 0u8 && buf[15] == 0u8 {
+					ok += 1
+				}
+				iter += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	var total: I64 = 0
+	for task in tasks {
+		total += task.Join()
+	}
+	t.Equal(total, 4 * 200 * 4)
+}

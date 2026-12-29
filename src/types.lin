@@ -308,6 +308,9 @@ fun ValidateAuthMethod(method: AuthMethod) -> Unit ! SmtpError {
 			if user.Len() > 1024 || pass.Len() > 1024 {
 				return .Err(SmtpError.New(.InvalidConfig, "authMethod user/pass must be at most 1024 bytes"))
 			}
+			if HasCrlfNul(user) || HasCrlfNul(pass) {
+				return .Err(SmtpError.New(.HeaderInjection, "authMethod Plain user/pass must not contain CR/LF/NUL"))
+			}
 		}
 		.Login{ user; pass } => {
 			if user.Len() == 0 || pass.Len() == 0 {
@@ -315,6 +318,9 @@ fun ValidateAuthMethod(method: AuthMethod) -> Unit ! SmtpError {
 			}
 			if user.Len() > 1024 || pass.Len() > 1024 {
 				return .Err(SmtpError.New(.InvalidConfig, "authMethod user/pass must be at most 1024 bytes"))
+			}
+			if HasCrlfNul(user) || HasCrlfNul(pass) {
+				return .Err(SmtpError.New(.HeaderInjection, "authMethod Login user/pass must not contain CR/LF/NUL"))
 			}
 		}
 	}
@@ -360,6 +366,9 @@ fun ValidateOptions(opts: SmtpConfig) -> Unit ! SmtpError {
 	try ValidateCommandText("option ehloDomain", opts.ehloDomain)
 	if opts.ehloDomain.Len() == 0 || opts.ehloDomain.Len() > 255 {
 		return .Err(SmtpError.New(.InvalidConfig, "option ehloDomain: must be 1..255 bytes"))
+	}
+	if HasControlByte(opts.ehloDomain) || opts.ehloDomain.Contains(" ") {
+		return .Err(SmtpError.New(.InvalidConfig, "option ehloDomain: must not contain spaces or control bytes"))
 	}
 	try ValidateCommandText("option serverName", opts.serverName)
 	if opts.serverName.Len() > 255 {

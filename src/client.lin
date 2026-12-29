@@ -5,6 +5,7 @@
 
 @file:When(BuildTarget.HAS_NET)
 
+import std.crypto
 import std.net
 
 /// Reusable SMTP client configuration wrapper.
@@ -29,7 +30,9 @@ fun ApplyActions(
 			.SendLine(line) => {
 				let bytes = List[U8].WithCapacity(line.Len())
 				bytes.AppendSlice(line.Bytes())
-				try transport.WriteBytes(bytes)
+				let wres = transport.WriteBytes(bytes)
+				crypto.Zeroize(bytes.AsSlice())
+				try wres
 			}
 			.SendData(data) => {
 				try transport.WriteBytes(data)
@@ -105,6 +108,9 @@ fun DriveSession(var proto: SmtpProtocol, var transport: Transport, opts: SmtpCo
 
 fun SendPrepared(opts: SmtpConfig, envelope: Envelope, mime: List[U8]) -> Unit ! SmtpError {
 	var proto = try SmtpProtocol.New(opts, envelope, mime)
+	defer {
+		proto.Zeroize()
+	}
 	var transport = try ConnectTransport(opts)
 	let res = DriveSession(var proto, var transport, opts)
 	transport.Close()
