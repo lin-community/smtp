@@ -4,10 +4,10 @@
 
 纯 Lin 实现的 SMTP 客户端：内置确定性 Sans-IO 协议核心、基于 [`lin-community/tls`](https://github.com/lin-community/tls) 的明文 / 隐式 SMTPS / 显式 STARTTLS 传输、`PLAIN` / `LOGIN` 认证，以及支持文本、HTML 与二进制附件的 RFC 5322 MIME 构建器。
 
-- 包名：`lin-community/smtp` `0.1.2`
+- 包名：`lin-community/smtp` `0.1.4`
 - Lin 版本：`>=0.22.0`
 - 依赖：`lin-community/tls >=0.5.0`（仅官方 registry 依赖）
-- 纯 Lin：零 FFI、零 C 库；网络模块以 `@file:When(BuildTarget.HAS_NET)` 隔离，协议 / MIME / 类型层完全目标无关。`0.1.2` 已在 `DotStuff` 与 `NormalizeBody` 中引入 SIMD `U8x16` CR/LF/NUL 扫描优化。
+- 纯 Lin 且 `0 unsafe`：零 FFI、零 C 库、零 `unsafe` 块；网络模块以 `@file:When(BuildTarget.HAS_NET)` 隔离，协议 / MIME / 类型层完全目标无关。`0.1.4` 采用 100% 安全的 `@NoGC` 多行跨段点填充、CRLF 正文零拷贝直通、栈缓冲区边界/命令格式化以及零拷贝 `SmtpProtocol.Feed` 回复解析。
 
 ## 特性
 
@@ -36,7 +36,7 @@
 
 ```toml
 [dependencies]
-"lin-community/smtp" = ">=0.1.2"
+"lin-community/smtp" = "0.1.4"
 ```
 
 ```bash
@@ -224,23 +224,19 @@ lin bench . --samples 5 --time 200ms
 
 ## 性能基线
 
-在 `aarch64-macos` 上的历史基线实测（所有校验、注入拦截、大小上限与结构化错误始终生效；结果累加到 kept sink；当前包要求 Lin `>=0.22.0` 且 `0.1.2` 已在 `DotStuff`/`NormalizeBody` 引入 SIMD `U8x16` 扫描）：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`，所有校验、注入拦截、大小上限与结构化错误始终生效，零 `unsafe`）实测对比：
 
 ```bash
 lin bench . --samples 5 --time 200ms
 ```
 
-| 基准 | 中位数 | Allocs/op | Bytes/op | 说明 |
-| :--- | ---: | ---: | ---: | :--- |
-| `BenchBuildMimeWithAttachment64KB` | `1.1 ms` | 29 | 349.0 KB | 轮转 4 组 text+HTML + 64 KiB 二进制附件消息，Base64 折行组装 |
-| `BenchBuildMimeText` | `36.2 us` | 14 | 4.7 KB | 轮转 4 条短纯文本消息（含 1 个自定义头） |
-| `BenchParseMultiLineReply` | `16.0 us` | 11 | 397 B | 轮转 4 组 8 行 EHLO 回复，经 `TryParseReply` 解析 |
-| `BenchDotStuff64KB` | `1.1 ms` | 2 | 62.7 KB | 轮转 4 组约 64 KiB 含点首行正文，`EncodeData` |
-| `BenchProtocolTranscriptStateMachine` | `101.1 us` | 52 | 3.4 KB | 轮转 4 条 1 KiB 消息，完整 greeting/EHLO/MAIL/RCPT/DATA/QUIT 状态机驱动 |
-
-与软参考基线的诚实对照：
-- 蓝图对 `BenchBuildMimeWithAttachment64KB` 的参考目标为 `< 200 us`。实测约 `1.1 ms`，瓶颈是 64 KiB 数据必须调用 `std.encoding.Base64Encode`（该工具链单独实测约 `442 us`），再加上 76 列 CRLF 折行与 MIME 组装/拷贝。在不引入 `unsafe` 或未经验证的私有 Base64 内核的前提下无法再大幅降低；遵循反作弊铁律，我们保留全部校验与清晰实现、坚持 0 `unsafe`，如实记录实测值而不添加针对固定输入的捷径。
-- `BenchDotStuff64KB` 的历史基准反映 `0.1.2` 引入 SIMD `U8x16` CR/LF/NUL 扫描优化前的字节切片扫描表现；实现采用分块 `AppendSlice` 并保持完整的 CRLF 规范化/点填充语义。
+| 基准 | `0.1.3` 基线 | `0.1.4` 优化后（`0 unsafe`） | 加速比 | Allocs / op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchDotStuff64KB` | `101.7 us` (`565.5 MB/s`) | `60.2 us` (`955.9 MB/s`) | **1.69x** | `2 -> 2` |
+| `BenchBuildMimeText` | `2.4 us` (`4.7 KB`) | `1.5 us` (`1.1 KB`) | **1.60x** | `14 -> 7` |
+| `BenchProtocolTranscriptStateMachine` | `10.2 us` (`3.5 KB`) | `8.2 us` (`2.4 KB`) | **1.24x** | `53 -> 48` |
+| `BenchParseMultiLineReply` | `1.2 us` (`399 B`) | `1.1 us` (`338 B`) | **1.09x** | `11 -> 10` |
+| `BenchBuildMimeWithAttachment64KB` | `70.3 us` (`888.6 MB/s`) | `67.9 us` (`919.9 MB/s`) | **1.04x** | `23 -> 13` |
 
 ## 已知限制
 

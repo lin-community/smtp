@@ -283,3 +283,61 @@ fun TestSmtpConcurrentSecurityTortureRaceStress(t: ^testing.Test) {
 	}
 	t.Equal(total, 4 * 200 * 4)
 }
+
+@Test
+fun TestTortureDotStuffAndCapabilitiesEdgeCases(t: ^testing.Test) {
+	// 1. Exhaustive RFC 5321 dot-stuffing + CRLF normalization edge matrix (safe span-coalescing fast path).
+	let inputs: List[String] = [
+		"", ".", ".\n", ".\r", ".\r\n", "a\r\n.", "a\r\n.\r\n.\r\n", "a\n\n", "\r", "a\n.",
+		"a\r\n..\r\n", "a\r\n\r\n", "plain\r\nlines\r\n",
+	]
+	let expected: List[String] = [
+		"", "..\r\n", "..\r\n", "..\r\n", "..\r\n", "a\r\n..\r\n", "a\r\n..\r\n..\r\n", "a\r\n\r\n",
+		"\r\n", "a\r\n..\r\n", "a\r\n...\r\n", "a\r\n\r\n", "plain\r\nlines\r\n",
+	]
+	var i: I64 = 0
+	for i < inputs.Len() {
+		let raw = List[U8].WithCapacity(inputs[i].Len())
+		if inputs[i].Len() > 0 {
+			raw.AppendSlice(inputs[i].Bytes())
+		}
+		let stuffed = DotStuff(raw)
+		t.Equal(String.FromBytes(stuffed.AsSlice()), expected[i], "DotStuff mismatch at index " + i.ToString())
+		let encoded = EncodeData(raw)
+		match DecodeData(encoded) {
+			.Ok(decoded) => {
+				// Round-trip matches normalized CRLF form (with leading dots unstuffed).
+				if inputs[i] == "" {
+					t.Equal(decoded.Len(), 0 as I64)
+				} else {
+					t.Assert(decoded.Len() >= 2, "decoded non-empty must end in CRLF")
+					t.Equal(decoded[decoded.Len() - 2], b'\r')
+					t.Equal(decoded[decoded.Len() - 1], b'\n')
+				}
+			}
+			.Err(e) => t.Fail("DecodeData failed at index " + i.ToString() + ": " + e.ToString())
+		}
+		i += 1
+	}
+
+	// 2. ParseCapabilities case-insensitive / AUTH= / whitespace / SIZE edge cases.
+	let ehlo = match ParseReplyBlock("250-mail.local\r\n250-  starttls  \r\n250-auth=login  plain\r\n250-size 1048576\r\n250 8bitmime\r\n") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ParseReplyBlock failed: " + e.ToString())
+			return
+		}
+	}
+	let caps = ParseCapabilities(ehlo)
+	t.Assert(caps.startTls, "case-insensitive STARTTLS")
+	t.Assert(caps.authPlain, "case-insensitive AUTH= PLAIN")
+	t.Assert(caps.authLogin, "case-insensitive AUTH= LOGIN")
+	t.Equal(caps.size, 1048576 as I64)
+	t.Assert(caps.eightBitMime, "case-insensitive 8BITMIME")
+
+	// 3. ValidateAddress precedence: CR/LF/NUL later in string STILL returns HeaderInjection even after '<'.
+	match ValidateAddress("<bad>@example.com\r\nRCPT TO:<evil@example.com>") {
+		.Ok(_) => t.Fail("expected HeaderInjection rejection")
+		.Err(e) => t.Equal(e.kind, .HeaderInjection)
+	}
+}

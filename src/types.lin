@@ -147,11 +147,11 @@ pub struct MimeOptions {
 	pub maxMessageBytes: I64 = MAX_MESSAGE_BYTES
 }
 
-/// Returns `true` when `s` contains NUL, CR, or LF (the SMTP/header injection bytes).
-pub fun HasCrlfNul(s: String) -> Bool {
-	let b = s.Bytes()
+@NoGC
+fun HasCrlfNulSlice(b: Slice[U8]) -> Bool {
+	let n = b.Len()
 	var i: I64 = 0
-	for i < b.Len() {
+	for i < n {
 		let c = b[i]
 		if c == 0u8 || c == b'\r' || c == b'\n' {
 			return true
@@ -161,11 +161,16 @@ pub fun HasCrlfNul(s: String) -> Bool {
 	false
 }
 
-/// Returns `true` when `s` contains any ASCII control byte (`< 0x20` or `0x7F`).
-pub fun HasControlByte(s: String) -> Bool {
-	let b = s.Bytes()
+/// Returns `true` when `s` contains NUL, CR, or LF (the SMTP/header injection bytes).
+pub fun HasCrlfNul(s: String) -> Bool {
+	HasCrlfNulSlice(s.Bytes())
+}
+
+@NoGC
+fun HasControlByteSlice(b: Slice[U8]) -> Bool {
+	let n = b.Len()
 	var i: I64 = 0
-	for i < b.Len() {
+	for i < n {
 		let c = b[i]
 		if c < 0x20u8 || c == 0x7Fu8 {
 			return true
@@ -175,16 +180,49 @@ pub fun HasControlByte(s: String) -> Bool {
 	false
 }
 
+/// Returns `true` when `s` contains any ASCII control byte (`< 0x20` or `0x7F`).
+pub fun HasControlByte(s: String) -> Bool {
+	HasControlByteSlice(s.Bytes())
+}
+
+@NoGC
 fun IsAsciiVisible(c: U8) -> Bool {
 	c >= 0x21u8 && c <= 0x7Eu8
 }
 
+@NoGC
+fun HasByteSlice(b: Slice[U8], target: U8) -> Bool {
+	let n = b.Len()
+	var i: I64 = 0
+	for i < n {
+		if b[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
 /// Validates a header value (Subject, Reply-To, Date, custom header values).
 pub fun ValidateHeaderValue(field: String, value: String) -> Unit ! SmtpError {
-	if HasControlByte(value) {
+	if HasControlByteSlice(value.Bytes()) {
 		return .Err(SmtpError.New(.HeaderInjection, field + " contains forbidden control/CR/LF/NUL byte"))
 	}
 	.Ok(.())
+}
+
+@NoGC
+fun IsValidHeaderNameSlice(b: Slice[U8]) -> Bool {
+	let n = b.Len()
+	var i: I64 = 0
+	for i < n {
+		let c = b[i]
+		if c == 0u8 || c == b'\r' || c == b'\n' || c == b':' || c == b' ' || c == b'\t' || !IsAsciiVisible(c) {
+			return false
+		}
+		i += 1
+	}
+	true
 }
 
 /// Validates an RFC 5322 field-name token (visible ASCII excluding whitespace and colon).
@@ -192,53 +230,77 @@ pub fun ValidateHeaderName(name: String) -> Unit ! SmtpError {
 	if name.Len() == 0 || name.Len() > 78 {
 		return .Err(SmtpError.New(.HeaderInjection, "header name must be 1..78 bytes"))
 	}
-	let b = name.Bytes()
-	var i: I64 = 0
-	for i < b.Len() {
-		let c = b[i]
-		if c == 0u8 || c == b'\r' || c == b'\n' || c == b':' || c == b' ' || c == b'\t' || !IsAsciiVisible(c) {
-			return .Err(SmtpError.New(.HeaderInjection, "header name contains forbidden byte"))
-		}
-		i += 1
+	if !IsValidHeaderNameSlice(name.Bytes()) {
+		return .Err(SmtpError.New(.HeaderInjection, "header name contains forbidden byte"))
 	}
 	.Ok(.())
 }
 
-/// Validates one bare envelope/header address (`local@domain`, visible ASCII only).
-pub fun ValidateAddress(address: String) -> Unit ! SmtpError {
-	if HasCrlfNul(address) {
-		return .Err(SmtpError.New(.HeaderInjection, "address contains forbidden CR/LF/NUL byte"))
-	}
-	if address.Len() == 0 || address.Len() > 254 {
-		return .Err(SmtpError.New(.InvalidAddress, "address must be 1..254 bytes"))
-	}
-	let b = address.Bytes()
+// Single-pass @NoGC validator preserving exact error precedence (CR/LF/NUL takes priority).
+// 0=ok, 1=CRLF/NUL, 2=len, 3=angle/space, 4=non-visible, 5=disallowed, 6=multi-@, 7=bad-@ pos
+@NoGC
+fun ValidateAddressCode(b: Slice[U8]) -> I64 {
+	let n = b.Len()
+	var badCode: I64 = if n == 0 || n > 254 { 2 } else { 0 }
 	var at: I64 = -1
 	var i: I64 = 0
-	for i < b.Len() {
+	for i < n {
 		let c = b[i]
-		if c == b'<' || c == b'>' || c == b' ' {
-			return .Err(SmtpError.New(.InvalidAddress, "address contains angle bracket or space"))
+		if c == 0u8 || c == b'\r' || c == b'\n' {
+			return 1
 		}
-		if !IsAsciiVisible(c) {
-			return .Err(SmtpError.New(.InvalidAddress, "address contains non-visible-ASCII byte"))
-		}
-		if c == b',' || c == b';' || c == b':' || c == b'\\' || c == b'"' || c == b'(' ||
-				c == b')' || c == b'[' || c == b']' {
-			return .Err(SmtpError.New(.InvalidAddress, "address contains disallowed character"))
-		}
-		if c == b'@' {
-			if at >= 0 {
-				return .Err(SmtpError.New(.InvalidAddress, "address contains multiple '@'"))
+		if badCode == 0 {
+			if c == b'<' || c == b'>' || c == b' ' {
+				badCode = 3
+			} else if !IsAsciiVisible(c) {
+				badCode = 4
+			} else if c == b',' || c == b';' || c == b':' || c == b'\\' || c == b'"' || c == b'(' ||
+					c == b')' || c == b'[' || c == b']' {
+				badCode = 5
+			} else if c == b'@' {
+				if at >= 0 {
+					badCode = 6
+				} else {
+					at = i
+				}
 			}
-			at = i
 		}
 		i += 1
 	}
-	if at <= 0 || at >= address.Len() - 1 {
-		return .Err(SmtpError.New(.InvalidAddress, "address must be local@domain"))
+	if badCode != 0 {
+		return badCode
 	}
-	.Ok(.())
+	if at <= 0 || at >= n - 1 {
+		return 7
+	}
+	0
+}
+
+/// Validates one bare envelope/header address (`local@domain`, visible ASCII only).
+pub fun ValidateAddress(address: String) -> Unit ! SmtpError {
+	let code = ValidateAddressCode(address.Bytes())
+	if code == 0 {
+		return .Ok(.())
+	}
+	if code == 1 {
+		return .Err(SmtpError.New(.HeaderInjection, "address contains forbidden CR/LF/NUL byte"))
+	}
+	if code == 2 {
+		return .Err(SmtpError.New(.InvalidAddress, "address must be 1..254 bytes"))
+	}
+	if code == 3 {
+		return .Err(SmtpError.New(.InvalidAddress, "address contains angle bracket or space"))
+	}
+	if code == 4 {
+		return .Err(SmtpError.New(.InvalidAddress, "address contains non-visible-ASCII byte"))
+	}
+	if code == 5 {
+		return .Err(SmtpError.New(.InvalidAddress, "address contains disallowed character"))
+	}
+	if code == 6 {
+		return .Err(SmtpError.New(.InvalidAddress, "address contains multiple '@'"))
+	}
+	.Err(SmtpError.New(.InvalidAddress, "address must be local@domain"))
 }
 
 /// Validates an envelope sender and recipient list using `maxRecipients`.
@@ -279,13 +341,14 @@ pub fun ValidateAttachmentFilename(filename: String) -> Unit ! SmtpError {
 
 /// Validates an attachment MIME content type.
 pub fun ValidateContentType(contentType: String) -> Unit ! SmtpError {
-	if HasControlByte(contentType) {
+	let b = contentType.Bytes()
+	if HasControlByteSlice(b) {
 		return .Err(SmtpError.New(.HeaderInjection, "attachment content type contains forbidden control/CR/LF/NUL byte"))
 	}
-	if contentType.Len() == 0 || contentType.Len() > 128 {
+	if b.Len() == 0 || b.Len() > 128 {
 		return .Err(SmtpError.New(.InvalidConfig, "attachment content type must be 1..128 bytes"))
 	}
-	if !contentType.Contains("/") {
+	if !HasByteSlice(b, b'/') {
 		return .Err(SmtpError.New(.InvalidConfig, "attachment content type must be type/subtype"))
 	}
 	.Ok(.())
@@ -367,7 +430,8 @@ fun ValidateOptions(opts: SmtpConfig) -> Unit ! SmtpError {
 	if opts.ehloDomain.Len() == 0 || opts.ehloDomain.Len() > 255 {
 		return .Err(SmtpError.New(.InvalidConfig, "option ehloDomain: must be 1..255 bytes"))
 	}
-	if HasControlByte(opts.ehloDomain) || opts.ehloDomain.Contains(" ") {
+	let ehloBs = opts.ehloDomain.Bytes()
+	if HasControlByteSlice(ehloBs) || HasByteSlice(ehloBs, b' ') {
 		return .Err(SmtpError.New(.InvalidConfig, "option ehloDomain: must not contain spaces or control bytes"))
 	}
 	try ValidateCommandText("option serverName", opts.serverName)
