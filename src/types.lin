@@ -99,10 +99,10 @@ pub struct SmtpConfig {
 }
 
 /// Backwards-compatible alias for `SmtpConfig`.
-pub type SmtpOptions = SmtpConfig
+pub alias SmtpOptions = SmtpConfig
 
 /// Alias documenting bare visible-ASCII mailbox strings (`local@domain`).
-pub type Address = String
+pub alias Address = String
 
 /// Ordered custom header. Names must be RFC 5322 tokens; values reject all control characters.
 pub struct Header {
@@ -133,7 +133,7 @@ pub struct Email {
 }
 
 /// Backwards-compatible alias for `Email`.
-pub type MailMessage = Email
+pub alias MailMessage = Email
 
 /// Envelope sender and recipient paths used for `MAIL FROM` / `RCPT TO`.
 pub struct Envelope {
