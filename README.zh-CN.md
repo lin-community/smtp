@@ -4,14 +4,14 @@
 
 纯 Lin 实现的 SMTP 客户端：内置确定性 Sans-IO 协议核心、基于 [`lin-community/tls`](https://github.com/lin-community/tls) 的明文 / 隐式 SMTPS / 显式 STARTTLS 传输、`PLAIN` / `LOGIN` 认证，以及支持文本、HTML 与二进制附件的 RFC 5322 MIME 构建器。
 
-- 包名：`lin-community/smtp` `0.1.4`
+- 包名：`lin-community/smtp` `0.1.6`
 - Lin 版本：`>=0.22.0`
 - 依赖：`lin-community/tls >=0.5.0`（仅官方 registry 依赖）
-- 纯 Lin 且 `0 unsafe`：零 FFI、零 C 库、零 `unsafe` 块；网络模块以 `@file:When(BuildTarget.HAS_NET)` 隔离，协议 / MIME / 类型层完全目标无关。`0.1.4` 采用 100% 安全的 `@NoGC` 多行跨段点填充、CRLF 正文零拷贝直通、栈缓冲区边界/命令格式化以及零拷贝 `SmtpProtocol.Feed` 回复解析。
+- 纯 Lin 且 `0 unsafe`：零 FFI、零 C 库、零 `unsafe` 块；网络模块以 `@file:When(BuildTarget.HAS_NET)` 隔离，协议 / MIME / 类型层完全目标无关。采用 100% 安全的 `@NoGC` 多行跨段点填充、CRLF 正文零拷贝直通、栈缓冲区边界/命令格式化以及零拷贝 `SmtpProtocol.Feed` 回复解析。
 
 ## 特性
 
-- **Sans-IO 协议状态机**（`src/protocol.lin`）：无 IO、无系统时钟、无全局变量。
+- **Sans-IO 协议状态机**（`src/protocol.lin`、`src/reply_parse.lin`）：无 IO、无系统时钟、无全局变量。
   - 增量式 RFC 5321 回复解析器，支持分片输入与多行 `250-...` / `250 ...` 回复，拒绝状态码不一致与超限回复。
   - EHLO 能力解析（`STARTTLS`、`AUTH PLAIN LOGIN`、`AUTH=...`、`SIZE`、`8BITMIME`）。
   - 完整事务流程：greeting -> EHLO -> STARTTLS 升级 -> TLS 后 EHLO -> AUTH -> `MAIL FROM` -> 一个或多个 `RCPT TO` -> `DATA` -> 点填充正文 -> `QUIT`。
@@ -21,7 +21,7 @@
   - 基于 `tls >=0.5.0` 的 TLS 1.3，**强制校验证书链与主机名**（`serverName` 或 `host`，系统根证书或 `rootCaPem`）；不提供跳过校验选项。
   - STARTTLS 拒绝降级：未宣告 `STARTTLS` 能力或回复非 `220` 均返回 `TlsRequired`；握手前清空缓冲明文并绝不按 SMTP 解析；TLS 握手失败绝不回退明文。
 - **认证**：`AUTH PLAIN`（RFC 4616 初始响应与 334 挑战）与 `AUTH LOGIN`（用户名/密码挑战）；通过 `AuthMethod.Plain` 或 `AuthMethod.Login` 显式选择。除非显式设置 `allowPlaintextAuth = true`，否则拒绝在明文模式下发送凭据。
-- **RFC 5322 MIME 构建器**（`src/mime.lin`）：
+- **RFC 5322 MIME 构建器**（`src/mime.lin`、`src/mime_data.lin`）：
   - 支持仅 `text/plain`、仅 `text/html`、`multipart/alternative`（文本 + HTML），以及可嵌套 alternative 与 Base64 附件的 `multipart/mixed`。
   - 全文 CRLF 行尾；Base64 每 76 字符以 CRLF 折行；附件文件名引号/反斜杠转义；支持自定义 `X-*`/扩展头；RFC 2047 UTF-8 Base64 Subject 编码（ASCII 直通、多词折行）与解码。
   - Bcc 仅进入信封收件人，绝不写入邮件头。
@@ -36,7 +36,7 @@
 
 ```toml
 [dependencies]
-"lin-community/smtp" = "0.1.4"
+"lin-community/smtp" = "0.1.6"
 ```
 
 ```bash
@@ -159,11 +159,11 @@ pub fun SendReport(opts: smtp.SmtpConfig) -> Unit ! smtp.SmtpError {
 | `EncodeBase64Lines(data) -> String` | RFC 2045 Base64，76 字符/行，CRLF 折行 |
 | `NormalizeBody`、`ValidateEmail` | 正文 CRLF 规范化 / 全量消息校验辅助函数 |
 
-### MIME/线协议辅助（`src/mime.lin`、`src/rfc2047.lin`）
+### MIME/线协议辅助（`src/mime_data.lin`、`src/rfc2047.lin`）
 
-MIME 构建模块同时导出 `GenerateBoundary(seed, counter) -> String`、`DotStuff(data)`、`EncodeData(data)` 与 `DecodeData(encoded) -> List[U8] ! SmtpError`；RFC 2047 辅助函数位于 `src/rfc2047.lin`。
+MIME/线协议辅助模块（`src/mime_data.lin`）同时导出 `GenerateBoundary(seed, counter) -> String`、`DotStuff(data)`、`EncodeData(data)` 与 `DecodeData(encoded) -> List[U8] ! SmtpError`；RFC 2047 辅助函数位于 `src/rfc2047.lin`。
 
-### Sans-IO 协议层（`src/protocol.lin`）
+### Sans-IO 协议层（`src/protocol.lin`、`src/reply_parse.lin`）
 
 | 类型 / 函数 | 用途 |
 | :--- | :--- |
@@ -216,27 +216,28 @@ MIME 构建模块同时导出 `GenerateBoundary(seed, counter) -> String`、`Dot
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 5 --time 200ms .
 ```
 
 ## 性能基线
 
-在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`，所有校验、注入拦截、大小上限与结构化错误始终生效，零 `unsafe`）实测对比：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0`，`lin bench --opt speed --time 100ms --samples 3 .`，所有校验、注入拦截、大小上限与结构化错误始终生效，零 `unsafe`）实测：
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-| 基准 | `0.1.3` 基线 | `0.1.4` 优化后（`0 unsafe`） | 加速比 | Allocs / op |
-| :--- | ---: | ---: | ---: | ---: |
-| `BenchDotStuff64KB` | `101.7 us` (`565.5 MB/s`) | `60.2 us` (`955.9 MB/s`) | **1.69x** | `2 -> 2` |
-| `BenchBuildMimeText` | `2.4 us` (`4.7 KB`) | `1.5 us` (`1.1 KB`) | **1.60x** | `14 -> 7` |
-| `BenchProtocolTranscriptStateMachine` | `10.2 us` (`3.5 KB`) | `8.2 us` (`2.4 KB`) | **1.24x** | `53 -> 48` |
-| `BenchParseMultiLineReply` | `1.2 us` (`399 B`) | `1.1 us` (`338 B`) | **1.09x** | `11 -> 10` |
-| `BenchBuildMimeWithAttachment64KB` | `70.3 us` (`888.6 MB/s`) | `67.9 us` (`919.9 MB/s`) | **1.04x** | `23 -> 13` |
+| 基准 | `0.1.6` 中位数（`0 unsafe`） | 吞吐 | B/op / Allocs / op |
+| :--- | ---: | ---: | ---: |
+| `BenchDotStuff64KB` | `65.2 us` | `882.6 MB/s` | `62.7 KB` / `2` |
+| `BenchBuildMimeText` | `1.7 us` | - | `1.1 KB` / `7` |
+| `BenchProtocolTranscriptStateMachine` | `9.0 us` | - | `2.4 KB` / `48` |
+| `BenchParseMultiLineReply` | `1.3 us` | - | `338 B` / `10` |
+| `BenchBuildMimeWithAttachment64KB` | `75.4 us` | `828.7 MB/s` | `305.9 KB` / `13` |
 
 ## 已知限制
 

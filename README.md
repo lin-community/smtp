@@ -4,14 +4,14 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin SMTP client with a deterministic Sans-IO protocol core, plaintext / implicit SMTPS / explicit STARTTLS transport over [`lin-community/tls`](https://github.com/lin-community/tls), `PLAIN` / `LOGIN` authentication, and an RFC 5322 MIME builder for text, HTML, and binary attachments.
 
-- Package: `lin-community/smtp` `0.1.4`
+- Package: `lin-community/smtp` `0.1.6`
 - Lin: `>=0.22.0`
 - Dependency: `lin-community/tls >=0.5.0` (registry only)
-- Pure Lin & `0 unsafe`: no FFI, no C libraries, zero `unsafe` blocks; network modules are gated by `@file:When(BuildTarget.HAS_NET)`, while protocol/MIME/types are target-independent. `0.1.4` uses 100% safe `@NoGC` multi-line span-coalescing dot-stuffing, zero-copy CRLF body passthrough, stack-formatted boundaries/commands, and zero-copy `SmtpProtocol.Feed` reply parsing.
+- Pure Lin & `0 unsafe`: no FFI, no C libraries, zero `unsafe` blocks; network modules are gated by `@file:When(BuildTarget.HAS_NET)`, while protocol/MIME/types are target-independent. Uses 100% safe `@NoGC` multi-line span-coalescing dot-stuffing, zero-copy CRLF body passthrough, stack-formatted boundaries/commands, and zero-copy `SmtpProtocol.Feed` reply parsing.
 
 ## Features
 
-- **Sans-IO protocol state machine** (`src/protocol.lin`): no IO, no clock, no globals.
+- **Sans-IO protocol state machine** (`src/protocol.lin`, `src/reply_parse.lin`): no IO, no clock, no globals.
   - Incremental RFC 5321 reply parser supporting fragmented input and multi-line `250-...` / `250 ...` replies, with mismatched-code and size-limit rejection.
   - EHLO capability parser (`STARTTLS`, `AUTH PLAIN LOGIN`, `AUTH=...`, `SIZE`, `8BITMIME`).
   - Full transaction flow: greeting -> EHLO -> STARTTLS upgrade -> post-TLS EHLO -> AUTH -> `MAIL FROM` -> one or more `RCPT TO` -> `DATA` -> dot-stuffed body -> `QUIT`.
@@ -21,7 +21,7 @@ Pure-Lin SMTP client with a deterministic Sans-IO protocol core, plaintext / imp
   - TLS 1.3 via `tls >=0.5.0` with **mandatory certificate-chain and hostname verification** against `serverName` (or `host`) and system roots or `rootCaPem`. There is no insecure-skip-verify option.
   - STARTTLS refuses downgrade: missing `STARTTLS` capability or any non-`220` reply fails with `TlsRequired`; buffered plaintext is discarded before the handshake and never parsed as SMTP; handshake failures never fall back to plaintext.
 - **Authentication**: `AUTH PLAIN` (RFC 4616 initial response and 334 challenge) and `AUTH LOGIN` (username/password challenges), selected explicitly via `AuthMethod.Plain` or `AuthMethod.Login`. Credentials over plaintext are refused unless `allowPlaintextAuth = true` is explicitly set.
-- **RFC 5322 MIME builder** (`src/mime.lin`):
+- **RFC 5322 MIME builder** (`src/mime.lin`, `src/mime_data.lin`):
   - `text/plain` only, `text/html` only, `multipart/alternative` (text + HTML), and `multipart/mixed` with optional nested alternative and base64 attachments.
   - CRLF line endings everywhere; Base64 wrapped at 76 characters with CRLF; quoted/escaped attachment filenames; custom `X-*`/extension headers; RFC 2047 UTF-8 Base64 Subject encoding (ASCII passthrough, multi-word folding) and decoding.
   - Bcc recipients are envelope-only and never emitted in message headers.
@@ -36,7 +36,7 @@ Pure-Lin SMTP client with a deterministic Sans-IO protocol core, plaintext / imp
 
 ```toml
 [dependencies]
-"lin-community/smtp" = "0.1.4"
+"lin-community/smtp" = "0.1.6"
 ```
 
 ```bash
@@ -159,11 +159,11 @@ Use `smtp.SmtpClient.New(opts)` + `client.Send(msg)` / `client.SendMime(envelope
 | `EncodeBase64Lines(data) -> String` | RFC 2045 Base64 at 76 chars/line with CRLF |
 | `NormalizeBody`, `ValidateEmail` | Body CRLF normalization / full message validation helpers |
 
-### MIME/wire helpers (`src/mime.lin`, `src/rfc2047.lin`)
+### MIME/wire helpers (`src/mime_data.lin`, `src/rfc2047.lin`)
 
-The MIME builder also exposes `GenerateBoundary(seed, counter) -> String`, `DotStuff(data)`, `EncodeData(data)`, and `DecodeData(encoded) -> List[U8] ! SmtpError`; RFC 2047 helpers live in `src/rfc2047.lin`.
+The MIME/wire module (`src/mime_data.lin`) also exposes `GenerateBoundary(seed, counter) -> String`, `DotStuff(data)`, `EncodeData(data)`, and `DecodeData(encoded) -> List[U8] ! SmtpError`; RFC 2047 helpers live in `src/rfc2047.lin`.
 
-### Sans-IO protocol (`src/protocol.lin`)
+### Sans-IO protocol (`src/protocol.lin`, `src/reply_parse.lin`)
 
 | Type / function | Purpose |
 | :--- | :--- |
@@ -216,27 +216,28 @@ Run all gates with Lin `>=0.22.0`:
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 5 --time 200ms .
 ```
 
 ## Benchmarks
 
-Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms`; all validation, injection checks, limits, and structured errors enabled with kept sinks, `0 unsafe`):
+Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0`, `lin bench --opt speed --time 100ms --samples 3 .`; all validation, injection checks, limits, and structured errors enabled with kept sinks, `0 unsafe`):
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-| Benchmark | `0.1.3` Baseline | `0.1.4` Optimized (`0 unsafe`) | Speedup | Allocs / op |
-| :--- | ---: | ---: | ---: | ---: |
-| `BenchDotStuff64KB` | `101.7 us` (`565.5 MB/s`) | `60.2 us` (`955.9 MB/s`) | **1.69x** | `2 -> 2` |
-| `BenchBuildMimeText` | `2.4 us` (`4.7 KB`) | `1.5 us` (`1.1 KB`) | **1.60x** | `14 -> 7` |
-| `BenchProtocolTranscriptStateMachine` | `10.2 us` (`3.5 KB`) | `8.2 us` (`2.4 KB`) | **1.24x** | `53 -> 48` |
-| `BenchParseMultiLineReply` | `1.2 us` (`399 B`) | `1.1 us` (`338 B`) | **1.09x** | `11 -> 10` |
-| `BenchBuildMimeWithAttachment64KB` | `70.3 us` (`888.6 MB/s`) | `67.9 us` (`919.9 MB/s`) | **1.04x** | `23 -> 13` |
+| Benchmark | `0.1.6` Median (`0 unsafe`) | Throughput | B/op / Allocs / op |
+| :--- | ---: | ---: | ---: |
+| `BenchDotStuff64KB` | `65.2 us` | `882.6 MB/s` | `62.7 KB` / `2` |
+| `BenchBuildMimeText` | `1.7 us` | - | `1.1 KB` / `7` |
+| `BenchProtocolTranscriptStateMachine` | `9.0 us` | - | `2.4 KB` / `48` |
+| `BenchParseMultiLineReply` | `1.3 us` | - | `338 B` / `10` |
+| `BenchBuildMimeWithAttachment64KB` | `75.4 us` | `828.7 MB/s` | `305.9 KB` / `13` |
 
 ## Known Limitations
 

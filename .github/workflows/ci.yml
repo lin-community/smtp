@@ -54,10 +54,13 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run tests (opt speed)
+        run: lin test --no-cache --opt speed -v .
 
       - name: Run tests (race)
         if: runner.os == 'Linux'
@@ -101,4 +104,4 @@ jobs:
 
       - name: Run benchmarks
         if: runner.os == 'Linux'
-        run: lin bench . --samples 5 --time 200ms
+        run: lin bench --opt speed --samples 5 --time 200ms .

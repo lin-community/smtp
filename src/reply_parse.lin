@@ -1,0 +1,415 @@
+//! RFC 5321 SMTP reply parser, EHLO capability parser, AUTH Base64 helpers,
+//! and stack-formatted SMTP command builders.
+
+import std.crypto
+import std.encoding
+
+/// One complete parsed SMTP reply: numeric status code and text lines (prefix stripped).
+pub struct SmtpReply {
+	pub code: I64
+	pub lines: List[String]
+}
+
+/// A completed reply parse with the number of input bytes consumed.
+pub struct ParsedReply {
+	pub end: I64
+	pub reply: SmtpReply
+}
+
+/// Parsed ESMTP capabilities from an EHLO multi-line reply.
+pub struct SmtpCapabilities {
+	pub startTls: Bool
+	pub authPlain: Bool
+	pub authLogin: Bool
+	pub size: I64
+	pub eightBitMime: Bool
+	pub lines: List[String]
+}
+
+fun EmptyCapabilities() -> SmtpCapabilities {
+	let emptyLines: List[String] = []
+	SmtpCapabilities{
+		startTls: false
+		authPlain: false
+		authLogin: false
+		size: -1
+		eightBitMime: false
+		lines: emptyLines
+	}
+}
+
+@NoGC
+fun DigitValue(b: U8) -> I64 {
+	if b < b'0' || b > b'9' {
+		return -1
+	}
+	(b - b'0') as I64
+}
+
+@NoGC
+fun FindNewlineSlice(buf: Slice[U8], start: I64) -> I64 {
+	let n = buf.Len()
+	var i = start
+	for i < n {
+		if buf[i] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun TryParseReplyValidated(buf: Slice[U8], maxLine: I64, maxLines: I64) -> ?ParsedReply ! SmtpError {
+	let bufLen = buf.Len()
+	if bufLen == 0 {
+		return .Ok(.None)
+	}
+
+	// Fast path: parse the first line directly to avoid allocating a throwaway list.
+	let nl0 = FindNewlineSlice(buf, 0)
+	if nl0 < 0 {
+		if bufLen > maxLine + 2 {
+			return .Err(SmtpError.New(.LimitExceeded, "SMTP reply line exceeds maxLineBytes (" + maxLine.ToString() + ")"))
+		}
+		return .Ok(.None)
+	}
+	var lineEnd0 = nl0
+	if lineEnd0 > 0 && buf[lineEnd0 - 1] == b'\r' {
+		lineEnd0 -= 1
+	}
+	if lineEnd0 > maxLine {
+		return .Err(SmtpError.New(.LimitExceeded, "SMTP reply line exceeds maxLineBytes (" + maxLine.ToString() + ")"))
+	}
+	if lineEnd0 < 4 {
+		return .Err(SmtpError.New(.Protocol, "malformed SMTP reply line (shorter than 4 bytes)"))
+	}
+	let d00 = DigitValue(buf[0])
+	let d01 = DigitValue(buf[1])
+	let d02 = DigitValue(buf[2])
+	if d00 < 0 || d01 < 0 || d02 < 0 {
+		return .Err(SmtpError.New(.Protocol, "malformed SMTP reply status code"))
+	}
+	let firstCode = d00 * 100 + d01 * 10 + d02
+	let sep0 = buf[3]
+	if sep0 != b'-' && sep0 != b' ' {
+		return .Err(SmtpError.New(.Protocol, "malformed SMTP reply separator"))
+	}
+	let text0 = if lineEnd0 > 4 {
+		String.FromBytes(buf[4..lineEnd0])
+	} else {
+		""
+	}
+	if sep0 == b' ' {
+		let single = List[String].WithCapacity(1)
+		single.Push(text0)
+		return .Ok(.Some(ParsedReply{ end: nl0 + 1; reply: SmtpReply{ code: firstCode; lines: single } }))
+	}
+
+	let lines = List[String].WithCapacity(8)
+	lines.Push(text0)
+	var pos = nl0 + 1
+	for pos < bufLen {
+		let nl = FindNewlineSlice(buf, pos)
+		if nl < 0 {
+			let partialLen = bufLen - pos
+			if partialLen > maxLine + 2 {
+				return .Err(SmtpError.New(.LimitExceeded, "SMTP reply line exceeds maxLineBytes (" + maxLine.ToString() + ")"))
+			}
+			return .Ok(.None)
+		}
+		var lineEnd = nl
+		if lineEnd > pos && buf[lineEnd - 1] == b'\r' {
+			lineEnd -= 1
+		}
+		let lineLen = lineEnd - pos
+		if lineLen > maxLine {
+			return .Err(SmtpError.New(.LimitExceeded, "SMTP reply line exceeds maxLineBytes (" + maxLine.ToString() + ")"))
+		}
+		if lineLen < 4 {
+			return .Err(SmtpError.New(.Protocol, "malformed SMTP reply line (shorter than 4 bytes)"))
+		}
+		let d0 = DigitValue(buf[pos])
+		let d1 = DigitValue(buf[pos + 1])
+		let d2 = DigitValue(buf[pos + 2])
+		if d0 < 0 || d1 < 0 || d2 < 0 {
+			return .Err(SmtpError.New(.Protocol, "malformed SMTP reply status code"))
+		}
+		let code = d0 * 100 + d1 * 10 + d2
+		let sep = buf[pos + 3]
+		if sep != b'-' && sep != b' ' {
+			return .Err(SmtpError.New(.Protocol, "malformed SMTP reply separator"))
+		}
+		if code != firstCode {
+			return .Err(SmtpError.New(.Protocol, "SMTP multi-line reply code mismatch"))
+		}
+		if lines.Len() >= maxLines {
+			return .Err(SmtpError.New(.LimitExceeded, "SMTP reply exceeds maxReplyLines (" + maxLines.ToString() + ")"))
+		}
+		let text = if lineLen > 4 {
+			String.FromBytes(buf[pos + 4..lineEnd])
+		} else {
+			""
+		}
+		lines.Push(text)
+		let end = nl + 1
+		if sep == b' ' {
+			return .Ok(.Some(ParsedReply{ end: end; reply: SmtpReply{ code: firstCode; lines: lines } }))
+		}
+		pos = end
+	}
+	.Ok(.None)
+}
+
+/// Attempts to parse one complete SMTP reply from the front of `buf`.
+///
+/// Supports RFC 5321 multi-line replies (`ddd-...` continuation lines terminated
+/// by a `ddd ...` line), enforcing `limits.maxLineBytes` and `limits.maxReplyLines`.
+/// Returns `Ok(None)` when more bytes are required, `Ok(Some(parsed))` when complete,
+/// and `Err` for malformed or oversized replies.
+pub fun TryParseReply(buf: Slice[U8], limits: SmtpLimits) -> ?ParsedReply ! SmtpError {
+	try limits.Validate()
+	TryParseReplyValidated(buf, limits.maxLineBytes, limits.maxReplyLines)
+}
+
+/// Parses a complete single reply block from `raw`; rejects trailing or incomplete bytes.
+pub fun ParseReplyBlock(raw: String) -> SmtpReply ! SmtpError {
+	let bytes = raw.Bytes()
+	let limits = SmtpLimits.Default()
+	let outcome = try TryParseReply(bytes, limits)
+	match outcome {
+		.Some(parsed) => {
+			if parsed.end != bytes.Len() {
+				return .Err(SmtpError.New(.Protocol, "trailing bytes after SMTP reply"))
+			}
+			.Ok(parsed.reply)
+		}
+		.None => .Err(SmtpError.New(.Protocol, "incomplete SMTP reply"))
+	}
+}
+
+@NoGC
+fun IsAsciiWs(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+@NoGC
+fun AsciiEqIgnoreCaseRange(bs: Slice[U8], start: I64, end: I64, lowerTarget: Slice[U8]) -> Bool {
+	let n = end - start
+	if n != lowerTarget.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var c = bs[start + i]
+		if c >= b'A' && c <= b'Z' {
+			c = c + 32u8
+		}
+		if c != lowerTarget[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun AsciiStartsWithIgnoreCaseRange(bs: Slice[U8], start: I64, end: I64, lowerPrefix: Slice[U8]) -> Bool {
+	let plen = lowerPrefix.Len()
+	if end - start < plen {
+		return false
+	}
+	AsciiEqIgnoreCaseRange(bs, start, start + plen, lowerPrefix)
+}
+
+@NoGC
+fun HasCapTokenInRange(bs: Slice[U8], start: I64, end: I64, lowerToken: Slice[U8]) -> Bool {
+	var pos = start
+	for pos < end {
+		for pos < end && IsAsciiWs(bs[pos]) {
+			pos += 1
+		}
+		let tokStart = pos
+		for pos < end && !IsAsciiWs(bs[pos]) {
+			pos += 1
+		}
+		if pos > tokStart && AsciiEqIgnoreCaseRange(bs, tokStart, pos, lowerToken) {
+			return true
+		}
+	}
+	false
+}
+
+@NoGC
+fun ParseNonNegI64Range(bs: Slice[U8], start: I64, end: I64) -> I64 {
+	var a = start
+	var b = end
+	for a < b && IsAsciiWs(bs[a]) {
+		a += 1
+	}
+	for b > a && IsAsciiWs(bs[b - 1]) {
+		b -= 1
+	}
+	if a >= b {
+		return -1
+	}
+	var i = a
+	if bs[i] == b'+' {
+		i += 1
+	}
+	if i >= b {
+		return -1
+	}
+	let maxI64: I64 = 9223372036854775807
+	var acc: I64 = 0
+	for i < b {
+		let c = bs[i]
+		if c < b'0' || c > b'9' {
+			return -1
+		}
+		let d = (c - b'0') as I64
+		if acc > (maxI64 - d) / 10 {
+			return -1
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	acc
+}
+
+/// Parses EHLO reply lines into boolean/NUMERIC capabilities.
+pub fun ParseCapabilities(reply: SmtpReply) -> SmtpCapabilities {
+	var caps = EmptyCapabilities()
+	let nLines = reply.lines.Len()
+	let allLines = if nLines > 1 {
+		List[String].WithCapacity(nLines - 1)
+	} else {
+		List[String].WithCapacity(0)
+	}
+	var idx: I64 = 1
+	for idx < nLines {
+		let rawLine = reply.lines[idx]
+		allLines.Push(rawLine)
+		let bs = rawLine.Bytes()
+		var a: I64 = 0
+		var b = bs.Len()
+		for a < b && IsAsciiWs(bs[a]) {
+			a += 1
+		}
+		for b > a && IsAsciiWs(bs[b - 1]) {
+			b -= 1
+		}
+		if AsciiEqIgnoreCaseRange(bs, a, b, b"starttls") || AsciiStartsWithIgnoreCaseRange(bs, a, b, b"starttls ") {
+			caps.startTls = true
+		} else if AsciiStartsWithIgnoreCaseRange(bs, a, b, b"auth ") || AsciiStartsWithIgnoreCaseRange(bs, a, b, b"auth=") {
+			if HasCapTokenInRange(bs, a + 5, b, b"plain") {
+				caps.authPlain = true
+			}
+			if HasCapTokenInRange(bs, a + 5, b, b"login") {
+				caps.authLogin = true
+			}
+		} else if AsciiEqIgnoreCaseRange(bs, a, b, b"size") {
+			caps.size = 0
+		} else if AsciiStartsWithIgnoreCaseRange(bs, a, b, b"size ") {
+			let v = ParseNonNegI64Range(bs, a + 5, b)
+			if v >= 0 {
+				caps.size = v
+			}
+		} else if AsciiEqIgnoreCaseRange(bs, a, b, b"8bitmime") {
+			caps.eightBitMime = true
+		}
+		idx += 1
+	}
+	caps.lines = allLines
+	caps
+}
+
+/// RFC 4616 PLAIN initial response Base64 token for `\0username\0password`.
+///
+/// The intermediate plaintext credential buffer is overwritten with volatile stores
+/// (`std.crypto.Zeroize`) before returning.
+pub fun EncodeAuthPlain(username: String, password: String) -> String {
+	let raw = List[U8].WithCapacity(username.Len() + password.Len() + 2)
+	raw.Push(0u8)
+	raw.AppendSlice(username.Bytes())
+	raw.Push(0u8)
+	raw.AppendSlice(password.Bytes())
+	let encoded = encoding.Base64Encode(raw.AsSlice())
+	crypto.Zeroize(raw.AsSlice())
+	encoded
+}
+
+/// Encodes an AUTH LOGIN username/password challenge response as Base64.
+///
+/// Copies into a scratch buffer that is volatile-zeroized via `std.crypto.Zeroize` after encoding.
+pub fun EncodeAuthLoginText(text: String) -> String {
+	let raw = List[U8].WithCapacity(text.Len())
+	if text.Len() > 0 {
+		raw.AppendSlice(text.Bytes())
+	}
+	let encoded = encoding.Base64Encode(raw.AsSlice())
+	crypto.Zeroize(raw.AsSlice())
+	encoded
+}
+
+/// Securely wipes a byte slice containing credentials or sensitive auth tokens using volatile stores.
+pub fun ZeroizeBytes(buf: Slice[U8]) {
+	crypto.Zeroize(buf)
+}
+
+@NoGC
+fun WriteCmdPartsArr300(prefix: Slice[U8], mid: Slice[U8], suffix: Slice[U8], var out: Array[U8, 300]) -> I64 {
+	var p: I64 = 0
+	var i: I64 = 0
+	for i < prefix.Len() {
+		out[p] = prefix[i]
+		p += 1
+		i += 1
+	}
+	i = 0
+	for i < mid.Len() {
+		out[p] = mid[i]
+		p += 1
+		i += 1
+	}
+	i = 0
+	for i < suffix.Len() {
+		out[p] = suffix[i]
+		p += 1
+		i += 1
+	}
+	p
+}
+
+fun FormatCmdLine(prefix: Slice[U8], mid: String, suffix: Slice[U8]) -> String {
+	let mb = mid.Bytes()
+	let total = prefix.Len() + mb.Len() + suffix.Len()
+	if total <= 300 {
+		var tmp = Array[U8, 300].Zero()
+		let len = WriteCmdPartsArr300(prefix, mb, suffix, var tmp)
+		return String.FromBytes(tmp.AsSlice()[0..len])
+	}
+	let sb = StringBuilder.WithCapacity(total)
+	sb.AppendSlice(prefix)
+	sb.AppendSlice(mb)
+	sb.AppendSlice(suffix)
+	sb.Build()
+}
+
+fun ReplyDesc(reply: SmtpReply) -> String {
+	let line = reply.LastLine()
+	if line.Len() == 0 {
+		reply.code.ToString()
+	} else {
+		reply.code.ToString() + " " + line
+	}
+}
+
+def SmtpReply {
+	/// Returns the final text line of this reply (or `""` when empty).
+	pub fun LastLine(self) -> String {
+		if self.lines.Len() == 0 {
+			return ""
+		}
+		self.lines[self.lines.Len() - 1]
+	}
+}
